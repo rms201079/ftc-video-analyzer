@@ -1,0 +1,16 @@
+cd ~/ftc-video-analyzer
+cat << 'EOF' > .gitignore
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Date și videoclipuri mari (nu se urcă pe GitHub)
+data/*.mp4
+data/*.mov
+data/*.avi
+data/match_analytics.csv
+
+# Modele antrenate / descărcate local
+*.pt
+EOF
