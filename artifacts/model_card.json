@@ -1,0 +1,23 @@
+{
+  "model_name": "ftc-robot-detector-yolo11n",
+  "base_model": "yolo11n.pt",
+  "date": "2026-12-20T10:23:43.571873+00:00",
+  "train_images": 207,
+  "val_images": 52,
+  "epochs_configured": 60,
+  "epochs_ran": 60,
+  "imgsz": 640,
+  "batch": 16,
+  "metrics": {
+    "mAP50": 0.8329,
+    "mAP50-95": 0.7084,
+    "precision": 0.7432,
+    "recall": 0.803
+  },
+  "exported_files": {
+    "pytorch_weights": "/content/artifacts/best.pt",
+    "onnx_model": "/content/artifacts/best.onnx",
+    "results_plot": "/content/artifacts/results.png",
+    "confusion_matrix": "/content/artifacts/confusion_matrix.png"
+  }
+}

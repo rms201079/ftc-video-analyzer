@@ -1,0 +1,52 @@
+{
+  "stage": "prepare",
+  "timestamp_utc": "2026-12-20T10:17:42.310350+00:00",
+  "environment": {
+    "python": "3.13.18",
+    "cuda_available": true,
+    "gpu_name": "Tesla T4",
+    "torch_version": "2.14.1+cu130",
+    "ultralytics_version": "8.4.250",
+    "opencv_version": "4.14.0"
+  },
+  "video": {
+    "path": "/content/Recording 2026-12-19 at 00.33.30.mp4",
+    "width": 1718,
+    "height": 954,
+    "fps": 60.0,
+    "total_frames": 10971,
+    "duration_sec": 182.85
+  },
+  "extraction": {
+    "video_total_frames": 10971,
+    "inspected_frames": 0,
+    "skipped_stride": 0,
+    "skipped_blur": 0,
+    "skipped_similar": 0,
+    "passed_filters": 282,
+    "trimmed_by_cap": 0,
+    "saved_frames": 282,
+    "reused_existing_frames": true
+  },
+  "autolabel_model_used": "yoloe-11l-seg.pt",
+  "autolabel": {
+    "total_images_processed": 282,
+    "images_with_detections": 259,
+    "images_without_detections": 23,
+    "total_raw_boxes": 1355,
+    "kept_boxes": 642,
+    "removed_too_small": 208,
+    "removed_too_large": 462,
+    "removed_above_roi": 43,
+    "removed_geometric_total": 713
+  },
+  "dataset_split": {
+    "train_images": 207,
+    "val_images": 52,
+    "train_boxes": 510,
+    "val_boxes": 132
+  },
+  "data_yaml": "/content/ftc_dataset/data.yaml",
+  "preview_count": 12,
+  "preview_dir": "/content/preview_labels"
+}

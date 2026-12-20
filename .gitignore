@@ -1,16 +1,17 @@
-cd ~/ftc-video-analyzer
-cat << 'EOF' > .gitignore
+# Python / virtual environment
 .venv/
 __pycache__/
 *.pyc
 .DS_Store
 
-# Date și videoclipuri mari (nu se urcă pe GitHub)
-data/*.mp4
-data/*.mov
-data/*.avi
+# Raw datasets and match videos
+dataset_raw/
+*.mp4
+*.mov
+*.avi
 data/match_analytics.csv
 
-# Modele antrenate / descărcate local
+# Model weights / exported binaries
 *.pt
-EOF
+*.onnx
+artifacts_bundle.zip

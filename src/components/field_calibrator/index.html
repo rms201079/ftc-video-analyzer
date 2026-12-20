@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    .wrapper {
+      width: 100%;
+      position: relative;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      background: #111827;
+      touch-action: none;
+      cursor: crosshair;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+    }
+    .bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 2px 2px;
+      font-size: 12px;
+      color: #64748b;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .coords {
+      font-variant-numeric: tabular-nums;
+      color: #475569;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrapper" id="wrapper">
+    <canvas id="calibrator"></canvas>
+    <div class="bar">
+      <span>Trage colțurile verzi (1: TL – 4: BL) direct pe imagine.</span>
+      <span class="coords" id="coords"></span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const CORNER_LABELS = ["1: TL", "2: TR", "3: BR", "4: BL"];
+      const HIT_RADIUS_CSS = 22;
+      const HANDLE_RADIUS_CSS = 10;
+
+      const canvas = document.getElementById("calibrator");
+      const ctx = canvas.getContext("2d");
+      const coordsEl = document.getElementById("coords");
+      const wrapper = document.getElementById("wrapper");
+
+      const img = new Image();
+      let imageLoaded = false;
+      let currentImageB64 = null;
+      let imgWidth = 1280;
+      let imgHeight = 720;
+      let corners = [
+        [120, 90],
+        [1160, 90],
+        [1160, 630],
+        [120, 630],
+      ];
+      let exclusionsPx = [];
+      let draggingIdx = null;
+      let hoverIdx = null;
+      let lastReportedHeight = 0;
+
+      function postToStreamlit(type, payload) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true, type: type }, payload || {}),
+          "*"
+        );
+      }
+
+      function setFrameHeight() {
+        const h = Math.ceil(wrapper.getBoundingClientRect().height) + 4;
+        if (h > 0 && h !== lastReportedHeight) {
+          lastReportedHeight = h;
+          postToStreamlit("streamlit:setFrameHeight", { height: h });
+        }
+      }
+
+      function getDisplayScale() {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0) return 1.0;
+        return imgWidth / rect.width;
+      }
+
+      function clientToImage(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = rect.width > 0 ? imgWidth / rect.width : 1;
+        const scaleY = rect.height > 0 ? imgHeight / rect.height : 1;
+        const x = (clientX - rect.left) * scaleX;
+        const y = (clientY - rect.top) * scaleY;
+        return [
+          Math.max(0, Math.min(imgWidth - 1, x)),
+          Math.max(0, Math.min(imgHeight - 1, y)),
+        ];
+      }
+
+      function findNearestHandle(ix, iy) {
+        const hitRadius = HIT_RADIUS_CSS * getDisplayScale();
+        let bestIdx = null;
+        let bestDist = hitRadius;
+        for (let i = 0; i < corners.length; i++) {
+          const dx = ix - corners[i][0];
+          const dy = iy - corners[i][1];
+          const d = Math.hypot(dx, dy);
+          if (d <= bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        return bestIdx;
+      }
+
+      function updateCoordsBar() {
+        const parts = corners.map((c, i) => `P${i + 1}(${Math.round(c[0])}, ${Math.round(c[1])})`);
+        coordsEl.textContent = parts.join(" · ");
+      }
+
+      function drawPolygon(pts, fillStyle, strokeStyle, lineWidth) {
+        if (!pts || pts.length < 3) return;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i][0], pts[i][1]);
+        }
+        ctx.closePath();
+        ctx.fillStyle = fillStyle;
+        ctx.fill();
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = lineWidth;
+        ctx.stroke();
+      }
+
+      function draw() {
+        const scale = getDisplayScale();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        if (imageLoaded) {
+          ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
+        } else {
+          ctx.fillStyle = "#111827";
+          ctx.fillRect(0, 0, imgWidth, imgHeight);
+        }
+
+        // Field homography polygon
+        drawPolygon(
+          corners,
+          "rgba(46, 204, 113, 0.18)",
+          "#2ecc71",
+          Math.max(2, 3 * scale)
+        );
+
+        // Optional BIOBUZZ exclusion zones
+        if (Array.isArray(exclusionsPx)) {
+          for (let i = 0; i < exclusionsPx.length; i++) {
+            drawPolygon(
+              exclusionsPx[i],
+              "rgba(239, 68, 68, 0.25)",
+              "#ef4444",
+              Math.max(1.5, 2.2 * scale)
+            );
+          }
+        }
+
+        // Subtle dashed edge diagonals/midlines for visual perspective feedback
+        const fontPx = Math.max(12, Math.round(13 * scale));
+        const rBase = HANDLE_RADIUS_CSS * scale;
+
+        for (let i = 0; i < corners.length; i++) {
+          const [cx, cy] = corners[i];
+          const isActive = i === draggingIdx;
+          const isHover = i === hoverIdx;
+          const r = isActive ? rBase * 1.25 : isHover ? rBase * 1.12 : rBase;
+
+          // Outer glow on hover/drag
+          if (isActive || isHover) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, r + 5 * scale, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(46, 204, 113, 0.35)";
+            ctx.fill();
+          }
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fillStyle = isActive ? "#00e676" : "#2ecc71";
+          ctx.fill();
+          ctx.strokeStyle = "#0f172a";
+          ctx.lineWidth = Math.max(1.5, 2.2 * scale);
+          ctx.stroke();
+
+          // Label badge
+          const label = isActive
+            ? `${CORNER_LABELS[i]} (${Math.round(cx)}, ${Math.round(cy)})`
+            : CORNER_LABELS[i];
+          ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+          const textW = ctx.measureText(label).width;
+          const padX = 6 * scale;
+          const padY = 4 * scale;
+          const boxH = fontPx + padY * 2;
+          const boxW = textW + padX * 2;
+          let bx = cx + r + 6 * scale;
+          let by = cy - boxH - 4 * scale;
+          if (bx + boxW > imgWidth - 4 * scale) bx = cx - r - 6 * scale - boxW;
+          if (bx < 4 * scale) bx = 4 * scale;
+          if (by < 4 * scale) by = cy + r + 6 * scale;
+          if (by + boxH > imgHeight - 4 * scale) by = imgHeight - boxH - 4 * scale;
+
+          ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
+          ctx.fillRect(bx, by, boxW, boxH);
+          ctx.fillStyle = "#ffffff";
+          ctx.textBaseline = "top";
+          ctx.fillText(label, bx + padX, by + padY);
+        }
+
+        updateCoordsBar();
+      }
+
+      function emitCorners() {
+        const value = corners.map((c) => [Math.round(c[0]), Math.round(c[1])]);
+        postToStreamlit("streamlit:setComponentValue", { value: value });
+      }
+
+      canvas.addEventListener("pointerdown", function (e) {
+        const [ix, iy] = clientToImage(e.clientX, e.clientY);
+        const idx = findNearestHandle(ix, iy);
+        if (idx !== null) {
+          draggingIdx = idx;
+          canvas.setPointerCapture(e.pointerId);
+          canvas.style.cursor = "grabbing";
+          corners[idx] = [ix, iy];
+          draw();
+          e.preventDefault();
+        }
+      });
+
+      canvas.addEventListener("pointermove", function (e) {
+        const [ix, iy] = clientToImage(e.clientX, e.clientY);
+        if (draggingIdx !== null) {
+          corners[draggingIdx] = [ix, iy];
+          draw();
+          e.preventDefault();
+        } else {
+          const prevHover = hoverIdx;
+          hoverIdx = findNearestHandle(ix, iy);
+          canvas.style.cursor = hoverIdx !== null ? "grab" : "crosshair";
+          if (prevHover !== hoverIdx) {
+            draw();
+          }
+        }
+      });
+
+      function endDrag(e) {
+        if (draggingIdx === null) return;
+        const [ix, iy] = clientToImage(e.clientX, e.clientY);
+        corners[draggingIdx] = [Math.round(ix), Math.round(iy)];
+        draggingIdx = null;
+        canvas.style.cursor = hoverIdx !== null ? "grab" : "crosshair";
+        draw();
+        emitCorners();
+        if (e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      }
+
+      canvas.addEventListener("pointerup", endDrag);
+      canvas.addEventListener("pointercancel", endDrag);
+
+      img.onload = function () {
+        imageLoaded = true;
+        draw();
+        setFrameHeight();
+      };
+
+      window.addEventListener("message", function (event) {
+        if (!event.data || event.data.type !== "streamlit:render") return;
+        const args = event.data.args || {};
+
+        if (args.img_width && args.img_height) {
+          const sizeChanged =
+            args.img_width !== imgWidth || args.img_height !== imgHeight;
+          imgWidth = Number(args.img_width);
+          imgHeight = Number(args.img_height);
+          if (sizeChanged || canvas.width !== imgWidth || canvas.height !== imgHeight) {
+            canvas.width = imgWidth;
+            canvas.height = imgHeight;
+          }
+        }
+
+        if (Array.isArray(args.exclusions_px)) {
+          exclusionsPx = args.exclusions_px;
+        }
+
+        if (draggingIdx === null && Array.isArray(args.corners) && args.corners.length === 4) {
+          corners = args.corners.map((c) => [Number(c[0]), Number(c[1])]);
+        }
+
+        if (args.image_b64 && args.image_b64 !== currentImageB64) {
+          currentImageB64 = args.image_b64;
+          img.src = "data:image/jpeg;base64," + args.image_b64;
+        } else {
+          draw();
+          setFrameHeight();
+        }
+      });
+
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(function () {
+          draw();
+          setFrameHeight();
+        });
+        ro.observe(wrapper);
+      } else {
+        window.addEventListener("resize", function () {
+          draw();
+          setFrameHeight();
+        });
+      }
+
+      postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+      setFrameHeight();
+    })();
+  </script>
+</body>
+</html>
