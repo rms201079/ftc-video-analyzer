@@ -37,6 +37,8 @@ class _BoxState:
     y2: float
     conf: float
     is_pred: bool
+    x_m: float = 0.0
+    y_m: float = 0.0
 
 
 def find_ffmpeg() -> str | None:
@@ -122,6 +124,8 @@ def _build_frame_lookup(
                     y2=float(row[7]),
                     conf=float(row[8]),
                     is_pred=True,
+                    x_m=float(row[2]),
+                    y_m=float(row[3]),
                 )
 
         # 2. Insert real observations from tracker_history
@@ -137,6 +141,8 @@ def _build_frame_lookup(
                     y2=float(row[7]),
                     conf=conf,
                     is_pred=is_pred,
+                    x_m=float(row[2]),
+                    y_m=float(row[3]),
                 )
 
         # 3. Linearly interpolate skipped frames when frame_stride > 1
@@ -156,6 +162,8 @@ def _build_frame_lookup(
                             y2=st_a.y2 + alpha * (st_b.y2 - st_a.y2),
                             conf=st_a.conf if not st_a.is_pred else st_b.conf,
                             is_pred=st_a.is_pred and st_b.is_pred,
+                            x_m=st_a.x_m + alpha * (st_b.x_m - st_a.x_m),
+                            y_m=st_a.y_m + alpha * (st_b.y_m - st_a.y_m),
                         )
 
         by_slot[sid] = slot_frames
@@ -248,7 +256,9 @@ def render_annotated_video(
     team_numbers: Mapping[str, Any] | None = None,
     frame_stride: int = 1,
     draw_field_polygon: bool = True,
+    draw_footpoint: bool = True,
     trail_length: int = 25,
+    max_frames: int | None = None,
     progress_callback: Callable[[float], None] | None = None,
     _ffmpeg_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -303,8 +313,11 @@ def render_annotated_video(
         raise RuntimeError("Nu am putut inițializa OpenCV VideoWriter (mp4v).")
 
     frames_written = 0
+    target_frames = min(total_frames, int(max_frames)) if (max_frames is not None and total_frames > 0) else total_frames
     try:
         while True:
+            if max_frames is not None and frames_written >= int(max_frames):
+                break
             ret, frame = cap.read()
             if not ret:
                 break
@@ -373,6 +386,41 @@ def render_annotated_video(
                         is_pred=False,
                     )
 
+                if draw_footpoint:
+                    if homography is not None:
+                        proj_px, proj_py = homography.unproject_point(state.x_m, state.y_m)
+                        fp_x = max(0, min(width - 1, int(round(proj_px))))
+                        fp_y = max(0, min(height - 1, int(round(proj_py))))
+                    else:
+                        fp_x = max(0, min(width - 1, int(round((state.x1 + state.x2) / 2.0))))
+                        fp_y = max(0, min(height - 1, int(round(state.y2))))
+                    cv2.circle(frame, (fp_x, fp_y), 7, (20, 20, 20), -1, cv2.LINE_AA)
+                    cv2.circle(frame, (fp_x, fp_y), 5, (0, 255, 255), -1, cv2.LINE_AA)
+                    cv2.circle(frame, (fp_x, fp_y), 2, color, -1, cv2.LINE_AA)
+                    coord_txt = f"({state.x_m:.2f}m,{state.y_m:.2f}m)"
+                    tx = max(4, min(width - 150, fp_x + 10))
+                    ty = max(18, min(height - 6, fp_y + 5))
+                    cv2.putText(
+                        frame,
+                        coord_txt,
+                        (tx, ty),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (15, 15, 15),
+                        3,
+                        cv2.LINE_AA,
+                    )
+                    cv2.putText(
+                        frame,
+                        coord_txt,
+                        (tx, ty),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (255, 255, 255),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
             _draw_hud(
                 frame,
                 frame_idx=frames_written,
@@ -384,9 +432,9 @@ def render_annotated_video(
             writer.write(frame)
             frames_written += 1
 
-            if progress_callback is not None and total_frames > 0:
-                if frames_written % 10 == 0 or frames_written == total_frames:
-                    progress_callback(min(0.95, frames_written / float(total_frames)))
+            if progress_callback is not None and target_frames > 0:
+                if frames_written % 10 == 0 or frames_written == target_frames:
+                    progress_callback(min(0.95, frames_written / float(target_frames)))
     finally:
         cap.release()
         writer.release()

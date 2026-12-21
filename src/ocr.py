@@ -18,19 +18,40 @@ def is_easyocr_available() -> bool:
     return importlib.util.find_spec("easyocr") is not None
 
 
+def get_ocr_device() -> str:
+    """Return target OCR compute device: 'cuda' when NVIDIA GPU is available, else 'cpu'."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+
 def _get_easyocr_reader() -> Any | None:
-    """Lazily initialize EasyOCR singleton on CPU (stable on Apple Silicon)."""
+    """Lazily initialize EasyOCR singleton on CUDA when available, falling back to CPU."""
     global _EASYOCR_READER, _EASYOCR_INIT_FAILED
     if _EASYOCR_READER is not None:
         return _EASYOCR_READER
     if _EASYOCR_INIT_FAILED or not is_easyocr_available():
         return None
+    use_gpu = get_ocr_device() == "cuda"
     try:
         import easyocr
 
-        _EASYOCR_READER = easyocr.Reader(["en"], gpu=False, verbose=False)
+        _EASYOCR_READER = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
         return _EASYOCR_READER
     except Exception:
+        if use_gpu:
+            try:
+                import easyocr
+
+                _EASYOCR_READER = easyocr.Reader(["en"], gpu=False, verbose=False)
+                return _EASYOCR_READER
+            except Exception:
+                pass
         _EASYOCR_INIT_FAILED = True
         return None
 
@@ -215,12 +236,15 @@ def read_team_number(
     bbox: Sequence[float],
     allowed_teams: Mapping[str, Sequence[str]] | Sequence[str] | None = None,
     min_conf: float = 0.35,
+    min_box_w: int = 32,
+    min_box_h: int = 24,
     _reader_fn: Callable[[np.ndarray], Sequence[Any]] | None = None,
 ) -> tuple[str | None, float, str]:
     """Read an FTC robot's team number from its alliance plate crop.
 
     Returns ``(team_number, confidence, plate_color)``. Fails softly with
-    ``(None, 0.0, plate_color)`` when EasyOCR is unavailable or unreadable.
+    ``(None, 0.0, plate_color)`` when EasyOCR is unavailable, the box is too small
+    to be readable, or digits cannot be matched.
     """
     if frame is None or frame.size == 0 or frame.ndim != 3:
         return None, 0.0, "unknown"
@@ -231,7 +255,7 @@ def read_team_number(
     cy1 = max(0, min(fh, y1))
     cx2 = max(0, min(fw, x2))
     cy2 = max(0, min(fh, y2))
-    if cx2 <= cx1 or cy2 <= cy1:
+    if (cx2 - cx1) < int(min_box_w) or (cy2 - cy1) < int(min_box_h):
         return None, 0.0, "unknown"
 
     robot_crop = frame[cy1:cy2, cx1:cx2]

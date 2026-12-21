@@ -118,6 +118,23 @@ class TestFieldHomography(unittest.TestCase):
         self.assertFalse(h.is_valid_ground_pixel(1000.0, 50.0))
         self.assertFalse(h.is_valid_ground_pixel(500.0, 100.0))
 
+    def test_project_stabilized_footpoint_clamps_perimeter_occluded_and_rejects_far_outside(self) -> None:
+        # Field corners are (100,100)..(500,500) -> 400px = 3.6576m (~109.36 px/m)
+        # Robot near bottom wall whose footpoint is pushed to y=550 (~4.11m, outside 0.35m margin)
+        # yet its bbox still overlaps the field polygon (y1=430..y2=550)
+        occluded_box = (250.0, 430.0, 350.0, 550.0)
+        xm, ym, accepted, clamped = self.homography.project_stabilized_footpoint(occluded_box)
+        self.assertTrue(accepted)
+        self.assertTrue(clamped)
+        self.assertGreaterEqual(xm, 0.0)
+        self.assertLessEqual(xm, FIELD_SIZE_METERS)
+        self.assertAlmostEqual(ym, FIELD_SIZE_METERS, places=4)
+
+        # Far outside detection with no overlap with field polygon must still be rejected
+        far_out = (10.0, 10.0, 50.0, 60.0)
+        _, _, accepted_far, _ = self.homography.project_stabilized_footpoint(far_out)
+        self.assertFalse(accepted_far)
+
 
 if __name__ == "__main__":
     unittest.main()

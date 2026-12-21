@@ -56,46 +56,117 @@ class _MobileNetV3Embedder:
 
         self._torch = torch
         self._F = F
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        if torch.cuda.is_available():
+            device = "cuda"
+            torch.backends.cudnn.benchmark = True
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             device = "mps"
         else:
             device = "cpu"
         self.device = device
+        self.use_fp16 = self.device == "cuda"
 
         base = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.DEFAULT)
         # Keep convolutional backbone + first Linear(576->1024)+Hardswish projection
         self.features = base.features.eval().to(self.device)
         self.proj = nn.Sequential(base.classifier[0], base.classifier[1]).eval().to(self.device)
+        if self.use_fp16:
+            self.features = self.features.half()
+            self.proj = self.proj.half()
         self._init_norm_tensors()
+        self._cuda_graph: Any | None = None
+        self._graph_bs: int = 4
+        self._static_x: Any | None = None
+        self._static_y: Any | None = None
+        if self.device == "cuda":
+            self._try_capture_cuda_graph()
 
     def _init_norm_tensors(self) -> None:
         torch = self._torch
-        self._mean = torch.tensor(_IMAGENET_MEAN, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
-        self._std = torch.tensor(_IMAGENET_STD, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+        dtype = torch.float16 if self.use_fp16 else torch.float32
+        self._mean = torch.tensor(_IMAGENET_MEAN, device=self.device, dtype=dtype).view(1, 3, 1, 1)
+        self._std = torch.tensor(_IMAGENET_STD, device=self.device, dtype=dtype).view(1, 3, 1, 1)
+
+    def _forward_tensor(self, t: Any) -> Any:
+        F = self._F
+        fmap = self.features(t)
+        h_mid = max(1, fmap.shape[2] // 2)
+        top_pool = fmap[:, :, :h_mid, :].mean(dim=(2, 3))
+        bot_pool = fmap[:, :, h_mid:, :].mean(dim=(2, 3))
+        vec = self._torch.cat([self.proj(top_pool), self.proj(bot_pool)], dim=1)
+        return F.normalize(vec.float(), p=2, dim=1)
+
+    def _try_capture_cuda_graph(self) -> None:
+        """Capture a static-batch CUDA Graph (bs=4) to eliminate WDDM kernel launch overhead."""
+        torch = self._torch
+        try:
+            dtype = torch.float16 if self.use_fp16 else torch.float32
+            static_x = torch.zeros(
+                (self._graph_bs, 3, _DEEP_INPUT_SIZE, _DEEP_INPUT_SIZE),
+                device="cuda",
+                dtype=dtype,
+            )
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream), torch.inference_mode():
+                for _ in range(3):
+                    static_y = self._forward_tensor(static_x)
+            torch.cuda.current_stream().wait_stream(stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph), torch.inference_mode():
+                static_y = self._forward_tensor(static_x)
+            torch.cuda.synchronize()
+            self._cuda_graph = graph
+            self._static_x = static_x
+            self._static_y = static_y
+        except Exception:
+            self._cuda_graph = None
+            self._static_x = None
+            self._static_y = None
 
     def _fallback_to_cpu(self) -> None:
         self.device = "cpu"
-        self.features = self.features.to("cpu")
-        self.proj = self.proj.to("cpu")
+        self.use_fp16 = False
+        self._cuda_graph = None
+        self._static_x = None
+        self._static_y = None
+        self.features = self.features.float().to("cpu")
+        self.proj = self.proj.float().to("cpu")
         self._init_norm_tensors()
 
     def _forward_batch(self, crops_rgb_np: np.ndarray) -> np.ndarray:
         torch = self._torch
-        F = self._F
+        dtype = torch.float16 if self.use_fp16 else torch.float32
         t = (
             torch.from_numpy(crops_rgb_np)
             .permute(0, 3, 1, 2)
-            .to(self.device, dtype=torch.float32)
+            .to(self.device, dtype=dtype, non_blocking=(self.device == "cuda"))
             / 255.0
         )
         t = (t - self._mean) / self._std
+        n = int(t.shape[0])
+
         with torch.inference_mode():
-            fmap = self.features(t)
-            h_mid = max(1, fmap.shape[2] // 2)
-            top_pool = fmap[:, :, :h_mid, :].mean(dim=(2, 3))
-            bot_pool = fmap[:, :, h_mid:, :].mean(dim=(2, 3))
-            vec = torch.cat([self.proj(top_pool), self.proj(bot_pool)], dim=1)
-            vec = F.normalize(vec, p=2, dim=1)
+            if self._cuda_graph is not None and self._static_x is not None and self._static_y is not None:
+                if n <= self._graph_bs:
+                    self._static_x[:n].copy_(t)
+                    self._cuda_graph.replay()
+                    return self._static_y[:n].detach().cpu().numpy().astype(np.float32, copy=True)
+                chunks: list[np.ndarray] = []
+                for start in range(0, n, self._graph_bs):
+                    sub = t[start : start + self._graph_bs]
+                    m = int(sub.shape[0])
+                    self._static_x[:m].copy_(sub)
+                    self._cuda_graph.replay()
+                    chunks.append(self._static_y[:m].detach().cpu().numpy().astype(np.float32, copy=True))
+                return np.concatenate(chunks, axis=0)
+
+            if self.use_fp16:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    vec = self._forward_tensor(t)
+            else:
+                vec = self._forward_tensor(t)
             return vec.detach().cpu().numpy().astype(np.float32, copy=False)
 
     def embed_batch(self, crops_bgr: Sequence[np.ndarray]) -> list[np.ndarray]:
@@ -113,7 +184,7 @@ class _MobileNetV3Embedder:
         try:
             vecs = self._forward_batch(batch_np)
         except RuntimeError:
-            if self.device != "mps":
+            if self.device == "cpu":
                 raise
             self._fallback_to_cpu()
             vecs = self._forward_batch(batch_np)
@@ -134,7 +205,7 @@ def _get_embedder() -> _MobileNetV3Embedder | None:
 
 
 def get_reid_device() -> str:
-    """Return active Re-ID compute device: 'mps', 'cpu', or 'hsv_only'."""
+    """Return active Re-ID compute device: 'cuda', 'mps', 'cpu', or 'hsv_only'."""
     embedder = _get_embedder()
     if embedder is None:
         return "hsv_only"
@@ -143,7 +214,7 @@ def get_reid_device() -> str:
 
 def is_deep_reid_available() -> bool:
     """Return True when the MobileNetV3-Small Re-ID embedder is active."""
-    return get_reid_device() in ("mps", "cpu")
+    return get_reid_device() in ("cuda", "mps", "cpu")
 
 
 def _compute_region_hsv_hist(hsv: np.ndarray) -> np.ndarray:
@@ -245,7 +316,19 @@ def _extract_crop_and_hsv(
     if crop.size == 0:
         return None
 
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Downsample oversized crops for fast, histogram-equivalent HSV statistics on CPU
+    ch0, cw0 = crop.shape[:2]
+    if max(ch0, cw0) > 96:
+        scale = 96.0 / float(max(ch0, cw0))
+        hsv_src = cv2.resize(
+            crop,
+            (max(2, int(round(cw0 * scale))), max(2, int(round(ch0 * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        hsv_src = crop
+
+    hsv = cv2.cvtColor(hsv_src, cv2.COLOR_BGR2HSV)
     hue = hsv[:, :, 0]
     sat = hsv[:, :, 1]
     val = hsv[:, :, 2]
@@ -452,6 +535,9 @@ def blend_signatures(
         norm = float(np.linalg.norm(blended_e))
         if norm > 0.0:
             emb = (blended_e / norm).astype(np.float32)
+    elif anchor_sig.embedding is not None:
+        # Preserve cached deep embedding during HSV-only Re-ID frame-skipping steps
+        emb = anchor_sig.embedding.copy()
 
     return RobotSignature(
         global_hsv_hist=global_h,

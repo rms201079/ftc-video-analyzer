@@ -188,7 +188,7 @@ def _render_sidebar_model_status() -> bool:
         st.sidebar.caption("`artifacts/model_card.json` nu a fost găsit (opțional).")
 
     reid_dev = get_reid_device()
-    if reid_dev in ("mps", "cpu"):
+    if reid_dev in ("cuda", "mps", "cpu"):
         st.sidebar.caption(f"Re-ID vizual: `MobileNetV3-Small ({reid_dev.upper()}) + HSV`")
     else:
         st.sidebar.caption("Re-ID vizual: `HSV + Spatial (fallback)`")
@@ -262,6 +262,7 @@ def _run_pipeline(
                     frame,
                     conf=low_conf_floor,
                     filter_persons=filter_persons,
+                    homography=homography if ignore_outside_field else None,
                 )
                 tracker.update(
                     detections,

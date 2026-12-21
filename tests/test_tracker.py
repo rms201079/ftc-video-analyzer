@@ -883,6 +883,67 @@ class TestFixedSlotTracker(unittest.TestCase):
         for f in range(41, 101):
             self.assertNotIn(f, by_f)
 
+    def test_kalman_bbox_size_stabilization_holds_height_during_rail_cut(self) -> None:
+        tracker = RobotTracker(
+            self.homography,
+            fps=30.0,
+            red_side="left",
+            size_hold_frames=3,
+            size_shrink_thresh=0.72,
+        )
+        # Frame 0-1: full-size robot (w=80, h=120) inside field
+        full_box_0 = Detection(x1=160.0, y1=180.0, x2=240.0, y2=300.0, conf=0.88)
+        full_box_1 = Detection(x1=162.0, y1=180.0, x2=242.0, y2=300.0, conf=0.88)
+        tracker.update([full_box_0], frame_idx=0, time_s=0.0)
+        tracker.update([full_box_1], frame_idx=1, time_s=1.0 / 30.0)
+
+        # Frame 2: robot passes behind black rail -> bottom cut off, raw height drops 120 -> 60
+        cut_box_2 = Detection(x1=164.0, y1=180.0, x2=244.0, y2=240.0, conf=0.75)
+        active_2 = tracker.update([cut_box_2], frame_idx=2, time_s=2.0 / 30.0)
+        self.assertEqual(len(active_2), 1)
+        pt2 = active_2[0][1]
+        # Height must stay stabilized (~120px) instead of collapsing to 60px
+        self.assertGreaterEqual(pt2.y2 - pt2.y1, 115.0)
+        self.assertAlmostEqual(pt2.x2 - pt2.x1, 80.0, delta=2.0)
+
+        # After >3 consecutive smaller frames, tracker adapts smoothly to genuine perspective shrink
+        active_f = []
+        for f in range(3, 7):
+            cut_f = Detection(x1=164.0, y1=180.0, x2=244.0, y2=240.0, conf=0.75)
+            active_f = tracker.update([cut_f], frame_idx=f, time_s=f / 30.0)
+        self.assertAlmostEqual(active_f[0][1].y2 - active_f[0][1].y1, 60.0, delta=2.0)
+
+    def test_pred_overlap_repulsion_expires_stuck_coasting_slot(self) -> None:
+        tracker = RobotTracker(
+            self.homography,
+            fps=30.0,
+            red_side="left",
+            pred_overlap_max_frames=3,
+        )
+        frame = np.full((600, 600, 3), (120, 120, 120), dtype=np.uint8)
+        d_r1 = _det_at_field_xy(self.homography, 1.0, 1.5, conf=0.90)
+        d_b1 = _det_at_field_xy(self.homography, 2.8, 1.5, conf=0.90)
+        _paint_box(frame, d_r1, (20, 20, 220))
+        _paint_box(frame, d_b1, (220, 40, 20))
+        tracker.update([d_r1, d_b1], frame_idx=0, time_s=0.0, frame_bgr=frame)
+
+        # Simulate R1 driving right onto B1's last position while B1 disappears (coasting)
+        frame2 = np.full((600, 600, 3), (120, 120, 120), dtype=np.uint8)
+        d_r1_at_b1 = _det_at_field_xy(self.homography, 2.8, 1.5, conf=0.92)
+        _paint_box(frame2, d_r1_at_b1, (20, 20, 220))
+        # Move R1 smoothly onto (2.8, 1.5)
+        tracker.slots["R1"].last_pos = (2.75, 1.5)
+        tracker.slots["R1"].last_seen_pos = (2.75, 1.5)
+        tracker.slots["R1"].kf_synced_pos = (2.75, 1.5)
+        tracker.slots["R1"].kf.reset_state(2.75, 1.5)
+
+        for f in range(1, 10):
+            tracker.update([d_r1_at_b1], frame_idx=f, time_s=f / 30.0, frame_bgr=frame2)
+
+        # B1's [PRED] must have expired after pred_overlap_max_frames (3), NOT emitted all 9 frames
+        self.assertTrue(tracker.slots["B1"].pred_expired)
+        self.assertLessEqual(len(tracker.slots["B1"].predicted_history), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

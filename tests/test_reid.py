@@ -104,8 +104,8 @@ class TestRobotReID(unittest.TestCase):
 
     def test_mobilenetv3_deep_embedding_device_and_batch(self) -> None:
         dev = get_reid_device()
-        self.assertIn(dev, ("mps", "cpu", "hsv_only"))
-        self.assertEqual(is_deep_reid_available(), dev in ("mps", "cpu"))
+        self.assertIn(dev, ("cuda", "mps", "cpu", "hsv_only"))
+        self.assertEqual(is_deep_reid_available(), dev in ("cuda", "mps", "cpu"))
 
         frame = _make_split_robot((20, 20, 220), (15, 15, 15), w=120, h=120)
         sig_single = extract_robot_signature(frame, (10, 10, 110, 110), use_deep=True)
@@ -114,7 +114,7 @@ class TestRobotReID(unittest.TestCase):
         self.assertIsNotNone(sigs_batch[0])
         self.assertIsNone(sigs_batch[1])
 
-        if dev in ("mps", "cpu"):
+        if dev in ("cuda", "mps", "cpu"):
             self.assertEqual(sig_single.backend, f"hybrid_mobilenetv3_{dev}")
             self.assertIsNotNone(sig_single.embedding)
             self.assertAlmostEqual(float(np.linalg.norm(sig_single.embedding)), 1.0, places=4)

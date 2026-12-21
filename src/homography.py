@@ -126,6 +126,82 @@ class FieldHomography:
         hi = self.field_size_m + float(margin_m)
         return lo <= x_m <= hi and lo <= y_m <= hi
 
+    def clamp_to_field(
+        self,
+        x_m: float,
+        y_m: float,
+        margin_m: float = 0.0,
+    ) -> tuple[float, float]:
+        """Clamp field coordinates into [-margin_m, field_size_m + margin_m]."""
+        lo = -float(margin_m)
+        hi = self.field_size_m + float(margin_m)
+        return (
+            float(max(lo, min(hi, float(x_m)))),
+            float(max(lo, min(hi, float(y_m)))),
+        )
+
+    def bbox_overlaps_field(
+        self,
+        bbox: Sequence[float],
+        margin_px: float = 0.0,
+    ) -> bool:
+        """Return True if any key point of bbox lies inside the calibrated field polygon."""
+        x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        probe_points = (
+            (cx, y2),
+            (x1, y2),
+            (x2, y2),
+            (cx, cy),
+            (cx, y1 + 0.75 * (y2 - y1)),
+        )
+        return any(self.is_inside_field(px, py, margin_px=margin_px) for px, py in probe_points)
+
+    def project_stabilized_footpoint(
+        self,
+        bbox: Sequence[float],
+        margin_m: float = FIELD_MARGIN_M,
+        perimeter_recover_margin_m: float = 0.85,
+        clamp_inside_field: bool = False,
+    ) -> tuple[float, float, bool, bool]:
+        """Project bbox footpoint with perimeter-occlusion stabilization.
+
+        Returns ``(x_m, y_m, accepted, was_clamped)``:
+        - Normal inside-field/margin footpoints pass through unchanged (or clamped to
+          ``[0, field_size_m]`` if ``clamp_inside_field=True``).
+        - When the bottom of a robot's box is temporarily cut by the perimeter rail so
+          its footpoint shifts outside ``margin_m`` while the bbox still overlaps the
+          calibrated field polygon, recovers the detection by clamping ``(x_m, y_m)``
+          inside ``[0, field_size_m]`` instead of dropping it as out-of-field.
+        """
+        fx, fy = bbox_footpoint(bbox)
+        if self.is_valid_ground_pixel(fx, fy):
+            x_m, y_m = self.project_point(fx, fy)
+            if self.is_within_field_meters(x_m, y_m, margin_m=margin_m):
+                if clamp_inside_field:
+                    cx_m, cy_m = self.clamp_to_field(x_m, y_m, margin_m=0.0)
+                    return cx_m, cy_m, True, (cx_m != x_m or cy_m != y_m)
+                return x_m, y_m, True, False
+
+            if self.is_within_field_meters(
+                x_m, y_m, margin_m=max(margin_m, perimeter_recover_margin_m)
+            ) and self.bbox_overlaps_field(bbox, margin_px=4.0):
+                cx_m, cy_m = self.clamp_to_field(x_m, y_m, margin_m=0.0)
+                return cx_m, cy_m, True, True
+            return x_m, y_m, False, False
+
+        # Fallback if y2 itself crossed above the horizon while lower/center bbox overlaps field
+        if self.bbox_overlaps_field(bbox, margin_px=0.0):
+            x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+            cx = 0.5 * (x1 + x2)
+            for py in (y2, y1 + 0.75 * (y2 - y1), 0.5 * (y1 + y2)):
+                if self.is_valid_ground_pixel(cx, py):
+                    x_m, y_m = self.project_point(cx, py)
+                    cx_m, cy_m = self.clamp_to_field(x_m, y_m, margin_m=0.0)
+                    return cx_m, cy_m, True, True
+        return 0.0, 0.0, False, False
+
     def is_inside_field(
         self,
         x_px: float,

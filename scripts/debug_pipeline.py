@@ -15,6 +15,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.detector import RobotDetector
 from src.homography import FIELD_MARGIN_M, FIELD_SIZE_METERS, FieldHomography, bbox_footpoint
+from src.ocr import get_ocr_device
 from src.reid import extract_robot_signature, extract_robot_signatures_batch, get_reid_device
 from src.tracker import SLOT_IDS, RobotTracker, smooth_and_repair_tracks
 
@@ -43,6 +44,7 @@ def _trapezoid_corners(width: int, height: int) -> list[tuple[float, float]]:
 def run_diagnostic(
     video_path: Path,
     max_frames: int = 30,
+    start_frame: int = 0,
     conf_infer: float = 0.20,
     conf_init: float = 0.45,
     filter_persons: bool = True,
@@ -50,9 +52,9 @@ def run_diagnostic(
 ) -> None:
     print(f"=== FTC Video Analyzer Pipeline Diagnostic ===")
     print(f"Video: {video_path}")
-    print(f"Params: max_frames={max_frames}, conf_infer={conf_infer}, conf_init={conf_init}, "
+    print(f"Params: start_frame={start_frame}, max_frames={max_frames}, conf_infer={conf_infer}, conf_init={conf_init}, "
           f"filter_persons={filter_persons}, use_trapezoid={use_trapezoid}")
-    print(f"Re-ID device: {get_reid_device()}")
+    print(f"Re-ID device: {get_reid_device()} | OCR device: {get_ocr_device()}")
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -75,7 +77,7 @@ def run_diagnostic(
         iou=0.45,
         filter_persons=filter_persons,
     )
-    print(f"Detector loaded: model={detector.model_path}, backend={detector.backend}")
+    print(f"Detector loaded: model={detector.model_path}, backend={detector.backend}, device={detector.device}")
 
     tracker = RobotTracker(
         homography=homography,
@@ -90,9 +92,13 @@ def run_diagnostic(
         "frames": 0,
         "yolo_raw": 0,
         "after_person_filter": 0,
+        "after_fragment_merge": 0,
+        "fragments_merged": 0,
         "pass_conf_floor": 0,
         "pass_valid_ground": 0,
         "pass_field_meters": 0,
+        "edge_clamped": 0,
+        "edge_dropped": 0,
         "reid_ok": 0,
         "reid_none": 0,
         "reid_exc": 0,
@@ -105,14 +111,17 @@ def run_diagnostic(
     first_frame_footpoints_logged = False
 
     try:
-        for frame_idx in range(max_frames):
+        if start_frame > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(start_frame))
+        for offset in range(max_frames):
+            frame_idx = int(start_frame) + offset
             ret, frame = cap.read()
             if not ret:
                 break
             totals["frames"] += 1
 
-            # 1. Raw YOLO before person filter
-            raw_dets = detector.detect(frame, conf=conf_infer, filter_persons=False)
+            # 1. Raw YOLO before person filter and fragment merging
+            raw_dets = detector.detect(frame, conf=conf_infer, filter_persons=False, merge_fragments=False)
             totals["yolo_raw"] += len(raw_dets)
 
             if not first_3_boxes_logged and raw_dets:
@@ -121,14 +130,18 @@ def run_diagnostic(
                     print(f"  [{d.x1:.1f}, {d.y1:.1f}, {d.x2:.1f}, {d.y2:.1f}, {d.conf:.3f}]")
                 first_3_boxes_logged = True
 
-            # 1b. After person filter (if enabled)
+            # 1b. After person filter (before merge) and after fragment merge
             if filter_persons:
-                dets = detector.detect(frame, conf=conf_infer, filter_persons=True)
+                dets_no_merge = detector.detect(frame, conf=conf_infer, filter_persons=True, merge_fragments=False)
             else:
-                dets = raw_dets
-            totals["after_person_filter"] += len(dets)
+                dets_no_merge = raw_dets
+            totals["after_person_filter"] += len(dets_no_merge)
 
-            # 2. Homography / footpoint check
+            dets = detector.detect(frame, conf=conf_infer, filter_persons=filter_persons, merge_fragments=True)
+            totals["after_fragment_merge"] += len(dets)
+            totals["fragments_merged"] += max(0, len(dets_no_merge) - len(dets))
+
+            # 2. Homography / footpoint check (with perimeter-occlusion stabilization)
             surviving_for_reid = []
             if not first_frame_footpoints_logged and dets:
                 print(f"\n[Stage 2] Frame {frame_idx} footpoints & field projection (margin={FIELD_MARGIN_M}m):")
@@ -144,17 +157,23 @@ def run_diagnostic(
                 valid_ground = homography.is_valid_ground_pixel(fx, fy)
                 if valid_ground:
                     totals["pass_valid_ground"] += 1
-                x_m, y_m = homography.project_point(fx, fy)
-                in_field = homography.is_within_field_meters(x_m, y_m, margin_m=FIELD_MARGIN_M)
-                if valid_ground and in_field:
+                x_m, y_m, accepted, was_clamped = homography.project_stabilized_footpoint(
+                    d.xyxy,
+                    margin_m=FIELD_MARGIN_M,
+                )
+                if accepted:
                     totals["pass_field_meters"] += 1
                     surviving_for_reid.append(d)
+                    if was_clamped:
+                        totals["edge_clamped"] += 1
+                else:
+                    totals["edge_dropped"] += 1
 
                 if not first_frame_footpoints_logged and dets:
                     print(
                         f"  box_conf={d.conf:.3f} foot=({fx:.1f}, {fy:.1f}) "
                         f"denom={denom:.6f} valid_ground={valid_ground} "
-                        f"proj=({x_m:.3f}m, {y_m:.3f}m) in_field={in_field}"
+                        f"proj=({x_m:.3f}m, {y_m:.3f}m) accepted={accepted} clamped={was_clamped}"
                     )
             if not first_frame_footpoints_logged and dets:
                 first_frame_footpoints_logged = True
@@ -204,6 +223,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Diagnostic script for FTC video analyzer pipeline.")
     parser.add_argument("--video", type=Path, default=ROOT_DIR / "data/match.mp4")
     parser.add_argument("--frames", type=int, default=30)
+    parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--conf-infer", type=float, default=0.20)
     parser.add_argument("--conf-init", type=float, default=0.45)
     parser.add_argument("--no-person-filter", action="store_true")
@@ -213,6 +233,7 @@ def main() -> None:
     run_diagnostic(
         video_path=args.video,
         max_frames=args.frames,
+        start_frame=args.start_frame,
         conf_infer=args.conf_infer,
         conf_init=args.conf_init,
         filter_persons=not args.no_person_filter,

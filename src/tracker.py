@@ -173,6 +173,8 @@ class RobotSlot:
     kf_synced_pos: tuple[float, float] | None = None
     frames_missed: int = 0
     consecutive_hits: int = 0
+    pred_overlap_frames: int = 0
+    pred_expired: bool = False
     last_seen_time: float | None = None
     color_votes: dict[str, int] = field(
         default_factory=lambda: {"red": 0, "blue": 0, "unknown": 0}
@@ -181,6 +183,9 @@ class RobotSlot:
     signature: RobotSignature | None = None
     appearance_hist: np.ndarray | None = None
     last_box_size: tuple[float, float] | None = None
+    last_bbox: tuple[float, float, float, float] | None = None
+    stable_box_size: tuple[float, float] | None = None
+    occluded_size_frames: int = 0
     ocr_votes: dict[str, float] = field(default_factory=dict)
     team_number: str | None = None
     team_confidence: float = 0.0
@@ -263,16 +268,24 @@ class RobotTracker:
         dup_vis_sim_thresh: float = 0.85,
         mutex_iou_thresh: float = 0.55,
         mutex_dist_m: float = 0.25,
+        pred_overlap_max_frames: int = 4,
         enable_ocr: bool = False,
         allowed_teams: Mapping[str, Sequence[str]] | Sequence[str] | None = None,
         ocr_interval: int = 15,
+        ocr_overlap_cooldown: int = 12,
+        ocr_min_box_w: int = 32,
+        ocr_min_box_h: int = 24,
         ocr_confirm_score: float = 1.10,
         ocr_high_lock_score: float = 2.20,
         ocr_reader_fn: Callable[..., tuple[str | None, float, str]] | None = None,
+        reid_interval: int = 3,
         max_speed_mps: float = 4.5,
         max_physical_speed_mps: float = 5.0,
         speed_jitter_slack_m: float = 0.15,
         velocity_ema_alpha: float = 0.45,
+        size_hold_frames: int = 3,
+        size_shrink_thresh: float = 0.72,
+        box_size_ema_alpha: float = 0.25,
     ) -> None:
         if fps <= 0:
             raise ValueError(f"fps must be positive, got {fps}.")
@@ -313,19 +326,32 @@ class RobotTracker:
         self.dup_vis_sim_thresh = float(dup_vis_sim_thresh)
         self.mutex_iou_thresh = float(mutex_iou_thresh)
         self.mutex_dist_m = float(mutex_dist_m)
+        self.pred_overlap_max_frames = max(0, int(pred_overlap_max_frames))
         self.enable_ocr = bool(enable_ocr)
         self.allowed_teams = allowed_teams
         self.ocr_interval = max(1, int(ocr_interval))
+        self.ocr_overlap_cooldown = max(1, int(ocr_overlap_cooldown))
+        self.ocr_min_box_w = max(1, int(ocr_min_box_w))
+        self.ocr_min_box_h = max(1, int(ocr_min_box_h))
         self.ocr_confirm_score = float(ocr_confirm_score)
         self.ocr_high_lock_score = float(ocr_high_lock_score)
         self._ocr_reader_fn = ocr_reader_fn or read_team_number
+        self.reid_interval = max(1, int(reid_interval))
         self.max_speed_mps = float(max_speed_mps)
         self.max_physical_speed_mps = float(max_physical_speed_mps)
         self.speed_jitter_slack_m = float(speed_jitter_slack_m)
         self.velocity_ema_alpha = float(velocity_ema_alpha)
+        self.size_hold_frames = max(0, int(size_hold_frames))
+        self.size_shrink_thresh = float(size_shrink_thresh)
+        self.box_size_ema_alpha = float(box_size_ema_alpha)
 
         self._prev_time: float | None = None
         self._processed_frames: int = 0
+        self._last_overlap_ocr_frame: int | None = None
+        self.edge_clamped_count: int = 0
+        self.edge_dropped_count: int = 0
+        self.reid_deep_frames: int = 0
+        self.reid_skipped_frames: int = 0
         self.slots: dict[str, RobotSlot] = self._create_slots()
         self._apply_robot_refs()
 
@@ -366,6 +392,8 @@ class RobotTracker:
             if bbox is not None and len(bbox) >= 4:
                 x1, y1, x2, y2 = (float(v) for v in bbox[:4])
                 slot.last_box_size = (max(4.0, x2 - x1), max(4.0, y2 - y1))
+                slot.last_bbox = (x1, y1, x2, y2)
+                slot.stable_box_size = slot.last_box_size
 
             if sig is not None:
                 slot.anchor_signature = sig
@@ -388,10 +416,67 @@ class RobotTracker:
             return "red" if on_left else "blue"
         return "blue" if on_left else "red"
 
+    def _should_run_deep_reid(
+        self,
+        surviving: Sequence[tuple[Detection, float, float]],
+        frame_idx: int | None,
+        predicted: Mapping[str, tuple[float, float]] | None,
+    ) -> bool:
+        """Decide whether to run MobileNetV3 deep Re-ID on this frame or skip to fast HSV.
+
+        Runs deep Re-ID on periodic refresh frames (every ``reid_interval``), on initial
+        lock frames, when any two detections overlap, when a detection is contested by
+        2+ active slots (``< 0.75 m``), or when a high-confidence detection appears far
+        from all active slots (potential new robot / occlusion recovery).
+        """
+        if self.reid_interval <= 1 or frame_idx is None or not predicted:
+            return True
+        if (int(frame_idx) % self.reid_interval) == 0:
+            return True
+
+        active_pred_items: list[tuple[str, tuple[float, float]]] = []
+        for sid, pos in predicted.items():
+            slot = self.slots[sid]
+            if slot.awaiting_first_lock:
+                return True
+            if slot.frames_missed == 0:
+                active_pred_items.append((sid, pos))
+
+        if not active_pred_items:
+            return True
+
+        n = len(surviving)
+        for i in range(n):
+            det_i, xm_i, ym_i = surviving[i]
+            for j in range(i + 1, n):
+                if compute_iou(det_i.xyxy, surviving[j][0].xyxy) >= _OVERLAP_IOU_THRESH:
+                    return True
+            close_slots = 0
+            nearest_d = float("inf")
+            for _, (px, py) in active_pred_items:
+                d = math.hypot(xm_i - px, ym_i - py)
+                if d < nearest_d:
+                    nearest_d = d
+                if d < 0.75:
+                    close_slots += 1
+            if close_slots >= 2:
+                return True
+            if det_i.conf >= self.conf_thresh and nearest_d > 0.65:
+                return True
+
+        return False
+
+    def _is_readable_ocr_box(self, bbox: Sequence[float]) -> bool:
+        bw = float(bbox[2]) - float(bbox[0])
+        bh = float(bbox[3]) - float(bbox[1])
+        return bw >= self.ocr_min_box_w and bh >= self.ocr_min_box_h
+
     def _filter_candidates(
         self,
         detections: Sequence[Detection],
         frame_bgr: np.ndarray | None,
+        frame_idx: int | None = None,
+        predicted: Mapping[str, tuple[float, float]] | None = None,
     ) -> list[_CandidateDetection]:
         has_image = frame_bgr is not None and frame_bgr.size > 0
         min_floor = min(self.low_conf_thresh, self.conf_thresh)
@@ -399,15 +484,22 @@ class RobotTracker:
         for det in detections:
             if det.conf < min_floor:
                 continue
-            # Strictly project floor-contact footpoint ((x1 + x2) / 2, y2), never bbox center
-            foot_x, foot_y = bbox_footpoint(det.xyxy)
-            if not self.homography.is_valid_ground_pixel(foot_x, foot_y):
-                continue
-            x_m, y_m = self.homography.project_point(foot_x, foot_y)
-            if self.ignore_outside_field and not self.homography.is_within_field_meters(
-                x_m, y_m, margin_m=self.field_margin_m
-            ):
-                continue
+            # Strictly project floor-contact footpoint ((x1 + x2) / 2, y2) with perimeter stabilization
+            if self.ignore_outside_field:
+                x_m, y_m, accepted, was_clamped = self.homography.project_stabilized_footpoint(
+                    det.xyxy,
+                    margin_m=self.field_margin_m,
+                )
+                if not accepted:
+                    self.edge_dropped_count += 1
+                    continue
+                if was_clamped:
+                    self.edge_clamped_count += 1
+            else:
+                foot_x, foot_y = bbox_footpoint(det.xyxy)
+                if not self.homography.is_valid_ground_pixel(foot_x, foot_y):
+                    continue
+                x_m, y_m = self.homography.project_point(foot_x, foot_y)
             if self.exclusions and self.homography.is_in_exclusion_zone(x_m, y_m, self.exclusions):
                 continue
             surviving.append((det, x_m, y_m))
@@ -416,7 +508,16 @@ class RobotTracker:
             return []
 
         if has_image:
-            sigs = extract_robot_signatures_batch(frame_bgr, [det.xyxy for det, _, _ in surviving])
+            run_deep = self._should_run_deep_reid(surviving, frame_idx=frame_idx, predicted=predicted)
+            if run_deep:
+                self.reid_deep_frames += 1
+            else:
+                self.reid_skipped_frames += 1
+            sigs = extract_robot_signatures_batch(
+                frame_bgr,
+                [det.xyxy for det, _, _ in surviving],
+                use_deep=run_deep,
+            )
         else:
             sigs = [None] * len(surviving)
 
@@ -721,6 +822,63 @@ class RobotTracker:
             slot.signature = blended
             slot.appearance_hist = blended.global_hsv_hist.copy()
 
+    def _stabilize_observed_box(
+        self,
+        slot: RobotSlot,
+        det: Detection,
+        filt_x: float,
+        filt_y: float,
+        is_init: bool,
+    ) -> tuple[float, float, float, float]:
+        """Prevent abrupt bbox shrinking over 1..size_hold_frames when rail-occluded."""
+        x1, y1, x2, y2 = float(det.x1), float(det.y1), float(det.x2), float(det.y2)
+        obs_w = max(4.0, x2 - x1)
+        obs_h = max(4.0, y2 - y1)
+
+        if is_init or slot.stable_box_size is None or self.size_hold_frames <= 0:
+            slot.stable_box_size = (obs_w, obs_h)
+            slot.occluded_size_frames = 0
+            return x1, y1, x2, y2
+
+        ref_w, ref_h = slot.stable_box_size
+        shrunk_w = obs_w < (self.size_shrink_thresh * ref_w)
+        shrunk_h = obs_h < (self.size_shrink_thresh * ref_h)
+
+        if (shrunk_w or shrunk_h) and slot.occluded_size_frames < self.size_hold_frames:
+            slot.occluded_size_frames += 1
+            stab_w = ref_w if shrunk_w else obs_w
+            stab_h = ref_h if shrunk_h else obs_h
+            cx = 0.5 * (x1 + x2)
+            nx1 = cx - 0.5 * stab_w
+            nx2 = cx + 0.5 * stab_w
+            if shrunk_h:
+                _, pred_py = self.homography.unproject_point(filt_x, filt_y)
+                if pred_py > y2 + 4.0:
+                    # Bottom cut by perimeter rail: keep visible top, restore downward height
+                    ny1 = y1
+                    ny2 = max(y2, y1 + stab_h)
+                else:
+                    # Top cut: keep visible floor-contact bottom, restore upward height
+                    ny2 = y2
+                    ny1 = y2 - stab_h
+            else:
+                ny1, ny2 = y1, y2
+            return nx1, ny1, nx2, ny2
+
+        if (shrunk_w or shrunk_h) and slot.occluded_size_frames >= self.size_hold_frames:
+            # Sustained smaller size beyond hold window: accept genuine perspective change
+            slot.occluded_size_frames = 0
+            slot.stable_box_size = (obs_w, obs_h)
+            return x1, y1, x2, y2
+
+        slot.occluded_size_frames = 0
+        alpha = self.box_size_ema_alpha
+        slot.stable_box_size = (
+            (1.0 - alpha) * ref_w + alpha * obs_w,
+            (1.0 - alpha) * ref_h + alpha * obs_h,
+        )
+        return x1, y1, x2, y2
+
     def _record_observation(
         self,
         slot: RobotSlot,
@@ -771,12 +929,22 @@ class RobotTracker:
         slot.last_seen_pos = raw_pos
         slot.last_seen_time = timestamp
         slot.frames_missed = 0
+        slot.pred_overlap_frames = 0
+        slot.pred_expired = False
         slot.consecutive_hits += 1
         slot.color_votes[cand.color] = slot.color_votes.get(cand.color, 0) + 1
-        slot.last_box_size = (
-            max(4.0, float(cand.det.x2 - cand.det.x1)),
-            max(4.0, float(cand.det.y2 - cand.det.y1)),
+        sx1, sy1, sx2, sy2 = self._stabilize_observed_box(
+            slot,
+            cand.det,
+            filt_x=filt_x,
+            filt_y=filt_y,
+            is_init=is_init,
         )
+        slot.last_box_size = (
+            max(4.0, float(sx2 - sx1)),
+            max(4.0, float(sy2 - sy1)),
+        )
+        slot.last_bbox = (float(sx1), float(sy1), float(sx2), float(sy2))
         self._update_signature(
             slot,
             cand.signature,
@@ -790,10 +958,10 @@ class RobotTracker:
             time_s=timestamp,
             x_m=filt_x,
             y_m=filt_y,
-            x1=float(cand.det.x1),
-            y1=float(cand.det.y1),
-            x2=float(cand.det.x2),
-            y2=float(cand.det.y2),
+            x1=float(sx1),
+            y1=float(sy1),
+            x2=float(sx2),
+            y2=float(sy2),
             conf=float(cand.det.conf),
         )
         slot.history.append(pt)
@@ -894,9 +1062,6 @@ class RobotTracker:
         self._prev_time = timestamp
         self._processed_frames += 1
 
-        candidates = self._deduplicate_candidates(
-            self._filter_candidates(detections, frame_bgr=frame_bgr)
-        )
         initialized_slots = [
             self.slots[sid]
             for sid in SLOT_IDS
@@ -908,34 +1073,57 @@ class RobotTracker:
             for slot in initialized_slots
         }
 
+        candidates = self._deduplicate_candidates(
+            self._filter_candidates(
+                detections,
+                frame_bgr=frame_bgr,
+                frame_idx=frame_idx,
+                predicted=predicted,
+            )
+        )
+
         matched_slot_ids: set[str] = set()
         matched_cand_idxs: set[int] = set()
         suppressed_cand_idxs: set[int] = set()
         active: list[tuple[str, TrackPoint]] = []
 
         if initialized_slots and candidates:
-            # Pre-assignment OCR strictly for contested candidates when team numbers are active
+            # Throttled pre-assignment OCR strictly for genuinely contested same-alliance / ambiguous detections
+            overlap_cooldown_ok = (
+                self._last_overlap_ocr_frame is None
+                or (int(frame_idx) - self._last_overlap_ocr_frame) >= self.ocr_overlap_cooldown
+            )
             if (
                 self.enable_ocr
+                and overlap_cooldown_ok
                 and frame_bgr is not None
                 and frame_bgr.size > 0
-                and (
-                    any(s.team_number is not None for s in initialized_slots)
-                    or self.allowed_teams is not None
-                )
+                and any(s.team_number is not None for s in initialized_slots)
             ):
+                active_slots = [
+                    s for s in initialized_slots
+                    if not s.awaiting_first_lock and s.frames_missed <= 15
+                ]
+                fired_overlap_ocr = False
                 for c_idx, cand in enumerate(candidates):
-                    close_slots = sum(
-                        1
-                        for s in initialized_slots
+                    if not self._is_readable_ocr_box(cand.det.xyxy):
+                        continue
+                    nearby_active = [
+                        s for s in active_slots
                         if math.hypot(cand.x_m - predicted[s.slot_id][0], cand.y_m - predicted[s.slot_id][1]) < 0.75
-                    )
-                    overlaps_cand = any(
-                        o_idx != c_idx and compute_iou(cand.det.xyxy, other.det.xyxy) >= _OVERLAP_IOU_THRESH
-                        for o_idx, other in enumerate(candidates)
-                    )
-                    if close_slots >= 2 or overlaps_cand:
-                        self._run_ocr_on_candidate(frame_bgr, cand)
+                    ]
+                    # Only run OCR if at least one nearby slot has a confirmed team number
+                    # AND two compatible nearby slots compete for this candidate
+                    if len(nearby_active) >= 2 and any(s.team_number is not None for s in nearby_active):
+                        compatible = [
+                            s for s in nearby_active
+                            if cand.color not in ("red", "blue") or s.alliance == cand.color
+                        ]
+                        if len(compatible) >= 2:
+                            self._run_ocr_on_candidate(frame_bgr, cand)
+                            fired_overlap_ocr = True
+                if fired_overlap_ocr:
+                    self._last_overlap_ocr_frame = int(frame_idx)
 
             num_slots = len(initialized_slots)
             num_cands = len(candidates)
@@ -960,7 +1148,7 @@ class RobotTracker:
                     if slot.awaiting_first_lock
                     else (
                         self.max_match_dist_lost_m
-                        if time_missed > 1.0
+                        if (time_missed > 1.0 or slot.pred_expired)
                         else self.max_match_dist_recent_m
                     )
                 )
@@ -994,24 +1182,33 @@ class RobotTracker:
                         if slot.awaiting_first_lock or dist > self.low_conf_max_dist_m:
                             continue
 
-                    # Physical speed gating: FTC robots cannot teleport (> 5.0 m/s -> forbidden)
+                    # Physical speed gating: FTC robots cannot teleport (> 5.0 m/s -> forbidden).
+                    # Exception: if the box still strongly overlaps slot.last_bbox (IoU >= 0.35)
+                    # on an immediately consecutive frame, the apparent footpoint jump is from
+                    # a perimeter rail slicing the bottom of the box, not teleportation.
                     if (
                         not slot.awaiting_first_lock
                         and slot.last_seen_time is not None
                         and slot.last_seen_pos is not None
                     ):
-                        dt_seen = max(frame_dt, timestamp - slot.last_seen_time)
-                        dist_last = math.hypot(
-                            cand.x_m - slot.last_seen_pos[0],
-                            cand.y_m - slot.last_seen_pos[1],
+                        same_box_rail_cut = (
+                            slot.frames_missed <= 2
+                            and slot.last_bbox is not None
+                            and compute_iou(cand.det.xyxy, slot.last_bbox) >= 0.35
                         )
-                        eff_speed_last = max(0.0, dist_last - self.speed_jitter_slack_m) / dt_seen
-                        eff_speed_pred = max(0.0, dist - self.speed_jitter_slack_m) / dt_seen
-                        if (
-                            eff_speed_last > self.max_physical_speed_mps
-                            or eff_speed_pred > self.max_physical_speed_mps
-                        ):
-                            continue
+                        if not same_box_rail_cut:
+                            dt_seen = max(frame_dt, timestamp - slot.last_seen_time)
+                            dist_last = math.hypot(
+                                cand.x_m - slot.last_seen_pos[0],
+                                cand.y_m - slot.last_seen_pos[1],
+                            )
+                            eff_speed_last = max(0.0, dist_last - self.speed_jitter_slack_m) / dt_seen
+                            eff_speed_pred = max(0.0, dist - self.speed_jitter_slack_m) / dt_seen
+                            if (
+                                eff_speed_last > self.max_physical_speed_mps
+                                or eff_speed_pred > self.max_physical_speed_mps
+                            ):
+                                continue
 
                     # Anti-hijack: coasting slot cannot steal a detection that looks more like an active slot
                     if self._is_blocked_by_anti_hijack(slot, cand, vis_sim, initialized_slots):
@@ -1111,7 +1308,7 @@ class RobotTracker:
                 matched_cand_idxs.add(c_idx)
                 active.append((slot.slot_id, pt))
 
-                # Throttled OCR voting on clean non-overlapping frames
+                # Throttled OCR voting on clean non-overlapping frames with confirmed-slot lock & cooldown
                 if self.enable_ocr and frame_bgr is not None and frame_bgr.size > 0 and not overlapping:
                     high_locked = (
                         slot.team_number is not None
@@ -1129,7 +1326,9 @@ class RobotTracker:
                             ocr_updated = True
                         slot.last_ocr_frame = int(frame_idx)
                         slot.needs_ocr_recheck = False
-                    elif was_coasting or slot.needs_ocr_recheck or (not high_locked and interval_due):
+                    elif interval_due and self._is_readable_ocr_box(cand.det.xyxy) and (
+                        not high_locked or was_coasting
+                    ):
                         team_num, ocr_conf = self._run_ocr_on_candidate(frame_bgr, cand)
                         if team_num is not None and self._team_allowed_for_slot(slot, team_num):
                             slot.ocr_votes[team_num] = slot.ocr_votes.get(team_num, 0.0) + ocr_conf
@@ -1140,7 +1339,10 @@ class RobotTracker:
             if ocr_updated:
                 self._reconcile_team_numbers()
 
-        # Unmatched initialized slots coast up to max_coast_time_s (1.5s), then freeze
+        # Unmatched initialized slots coast up to max_coast_time_s (1.5s), then freeze.
+        # Anti-duplication repulsion: if an active real slot strongly covers a coasting [PRED]
+        # slot (IoU >= mutex_iou_thresh or dist < mutex_dist_m) for > pred_overlap_max_frames,
+        # expire the stuck prediction so the two slots do not stay glued on the same robot.
         for slot in initialized_slots:
             if slot.slot_id in matched_slot_ids or slot.awaiting_first_lock:
                 continue
@@ -1151,7 +1353,7 @@ class RobotTracker:
                 if slot.last_seen_time is not None
                 else 0.0
             )
-            if time_missed > self.max_coast_time_s:
+            if time_missed > self.max_coast_time_s or slot.pred_expired:
                 slot.velocity = (0.0, 0.0)
                 if slot.kf is not None:
                     slot.kf.freeze_velocity()
@@ -1164,16 +1366,34 @@ class RobotTracker:
             if slot.last_box_size is not None:
                 px, py = self.homography.unproject_point(pred_x_m, pred_y_m)
                 bw, bh = slot.last_box_size
+                pred_box = (px - bw / 2.0, py - bh, px + bw / 2.0, py)
+
+                overlapped_by_active = any(
+                    compute_iou(pred_box, (act_pt.x1, act_pt.y1, act_pt.x2, act_pt.y2)) >= self.mutex_iou_thresh
+                    or math.hypot(pred_x_m - act_pt.x_m, pred_y_m - act_pt.y_m) < self.mutex_dist_m
+                    for _, act_pt in active
+                )
+                if overlapped_by_active:
+                    slot.pred_overlap_frames += 1
+                    if slot.pred_overlap_frames > self.pred_overlap_max_frames:
+                        slot.pred_expired = True
+                        slot.velocity = (0.0, 0.0)
+                        if slot.kf is not None:
+                            slot.kf.freeze_velocity()
+                        continue
+                else:
+                    slot.pred_overlap_frames = 0
+
                 slot.predicted_history.append(
                     TrackPoint(
                         frame_idx=int(frame_idx),
                         time_s=timestamp,
                         x_m=pred_x_m,
                         y_m=pred_y_m,
-                        x1=px - bw / 2.0,
-                        y1=py - bh,
-                        x2=px + bw / 2.0,
-                        y2=py,
+                        x1=pred_box[0],
+                        y1=pred_box[1],
+                        x2=pred_box[2],
+                        y2=pred_box[3],
                         conf=-1.0,
                     )
                 )
@@ -1195,9 +1415,12 @@ class RobotTracker:
                 ocr_init_updated = False
                 for sid, pt in newly_init:
                     slot = self.slots[sid]
+                    init_box = (pt.x1, pt.y1, pt.x2, pt.y2)
+                    if not self._is_readable_ocr_box(init_box):
+                        continue
                     team_num, ocr_conf, _ = self._ocr_reader_fn(
                         frame_bgr,
-                        (pt.x1, pt.y1, pt.x2, pt.y2),
+                        init_box,
                         allowed_teams=self.allowed_teams,
                     )
                     if team_num is not None and ocr_conf > 0.0 and self._team_allowed_for_slot(slot, str(team_num)):
@@ -1269,6 +1492,11 @@ class RobotTracker:
         """Reset all 4 fixed slots and re-apply any enrolled robot references."""
         self._prev_time = None
         self._processed_frames = 0
+        self._last_overlap_ocr_frame = None
+        self.edge_clamped_count = 0
+        self.edge_dropped_count = 0
+        self.reid_deep_frames = 0
+        self.reid_skipped_frames = 0
         self.slots = self._create_slots()
         self._apply_robot_refs()
 

@@ -19,3 +19,5 @@ data/match_analytics.csv
 *.onnx
 *.engine
 artifacts_bundle.zip
+exports/
+.pytest_cache/

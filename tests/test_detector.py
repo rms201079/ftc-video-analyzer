@@ -13,6 +13,7 @@ from src.detector import (
     compute_iou,
     filter_person_overlaps,
     load_model_card,
+    merge_vertical_fragments,
     resolve_model_path,
 )
 
@@ -92,6 +93,28 @@ class TestDetectorHelpers(unittest.TestCase):
         kept = filter_person_overlaps(robots, persons, iou_thresh=0.45)
         self.assertEqual(len(kept), 1)
         self.assertAlmostEqual(kept[0].x1, 200.0)
+
+    def test_merge_vertical_fragments_rail_split_and_nested(self) -> None:
+        # Rail splits one robot into upper and lower fragments with a 20px Y gap
+        top = Detection(1310.0, 383.0, 1450.0, 465.0, conf=0.52)
+        bot = Detection(1318.0, 485.0, 1490.0, 595.0, conf=0.46)
+        other_robot = Detection(470.0, 390.0, 640.0, 530.0, conf=0.90)
+
+        merged = merge_vertical_fragments([top, bot, other_robot], pad_px=2.0, frame_shape=(1100, 1992))
+        self.assertEqual(len(merged), 2)
+        # Merged robot spans both fragments with 2px safety padding and max conf
+        merged_r2 = [d for d in merged if d.x1 > 1000.0][0]
+        self.assertAlmostEqual(merged_r2.x1, 1308.0, places=2)
+        self.assertAlmostEqual(merged_r2.y1, 381.0, places=2)
+        self.assertAlmostEqual(merged_r2.x2, 1492.0, places=2)
+        self.assertAlmostEqual(merged_r2.y2, 597.0, places=2)
+        self.assertAlmostEqual(merged_r2.conf, 0.52, places=4)
+
+        # Two tall distinct robots stacked in perspective must NOT merge (merged aspect > 1.85)
+        tall_top = Detection(500.0, 100.0, 600.0, 230.0, conf=0.80)
+        tall_bot = Detection(505.0, 250.0, 605.0, 380.0, conf=0.82)
+        kept_sep = merge_vertical_fragments([tall_top, tall_bot])
+        self.assertEqual(len(kept_sep), 2)
 
 
 class TestRobotDetector(unittest.TestCase):
