@@ -1,17 +1,21 @@
 # Python / virtual environment
 .venv/
+venv/
 __pycache__/
 *.pyc
 .DS_Store
+.env
 
 # Raw datasets and match videos
 dataset_raw/
 *.mp4
 *.mov
 *.avi
+*.webm
 data/match_analytics.csv
 
 # Model weights / exported binaries
 *.pt
 *.onnx
+*.engine
 artifacts_bundle.zip

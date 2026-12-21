@@ -24,8 +24,13 @@ class Detection:
         return (self.x1, self.y1, self.x2, self.y2)
 
     @property
-    def bottom_center(self) -> tuple[float, float]:
+    def footpoint(self) -> tuple[float, float]:
+        """Floor-contact point ((x1 + x2) / 2, y2) for 3D-to-ground homography projection."""
         return ((self.x1 + self.x2) / 2.0, self.y2)
+
+    @property
+    def bottom_center(self) -> tuple[float, float]:
+        return self.footpoint
 
 
 def compute_iou(box_a: Sequence[float], box_b: Sequence[float]) -> float:
@@ -111,7 +116,7 @@ class RobotDetector:
         self,
         artifacts_dir: Path | str = Path("artifacts"),
         model_path: Path | str | None = None,
-        conf: float = 0.45,
+        conf: float = 0.20,
         iou: float = 0.45,
         imgsz: int = 640,
         filter_persons: bool = True,

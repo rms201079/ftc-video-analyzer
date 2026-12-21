@@ -61,6 +61,23 @@ class TestAllianceRelabel(unittest.TestCase):
         self.assertEqual(res[7]["alliance"], "blue")
         self.assertEqual(res[7]["blue_votes"], 2)
 
+    def test_supports_string_slot_ids(self) -> None:
+        relabeler = AllianceRelabeler(sample_stride=1, min_votes=2)
+        red_frame = self._solid_bgr(10, 15, 210, size=100)
+        blue_frame = self._solid_bgr(210, 30, 15, size=100)
+        bbox = (10, 10, 90, 90)
+
+        relabeler.observe("R1", red_frame, bbox)
+        relabeler.observe("R1", red_frame, bbox)
+        relabeler.observe("B1", blue_frame, bbox)
+        relabeler.observe("B1", blue_frame, bbox)
+
+        res = relabeler.finalize(track_ids=["B2", "R1", "B1", "R2"])
+        self.assertEqual(res["R1"]["alliance"], "red")
+        self.assertEqual(res["B1"]["alliance"], "blue")
+        self.assertEqual(res["R2"]["alliance"], "unknown")
+        self.assertEqual(res["B2"]["alliance"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

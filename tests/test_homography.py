@@ -5,8 +5,10 @@ import unittest
 import numpy as np
 
 from src.homography import (
+    FIELD_MARGIN_M,
     FIELD_SIZE_METERS,
     FieldHomography,
+    bbox_footpoint,
     draw_calibration_overlay,
     is_in_exclusion_zone,
 )
@@ -82,6 +84,39 @@ class TestFieldHomography(unittest.TestCase):
         self.assertGreater(int(overlay.sum()), 0)
         # Ensure original frame was not mutated in place
         self.assertEqual(int(frame.sum()), 0)
+
+    def test_bbox_footpoint_and_field_margin_meters(self) -> None:
+        self.assertAlmostEqual(FIELD_MARGIN_M, 0.35, places=4)
+        self.assertEqual(bbox_footpoint((100, 50, 200, 310)), (150.0, 310.0))
+
+        # Slight outside-edge footpoint within [-0.35, 3.6576 + 0.35] must be accepted
+        self.assertTrue(self.homography.is_within_field_meters(-0.20, 1.80))
+        self.assertTrue(self.homography.is_within_field_meters(3.85, 3.80))
+        self.assertFalse(self.homography.is_within_field_meters(-0.50, 1.80))
+        self.assertFalse(self.homography.is_within_field_meters(4.20, 1.80))
+
+        # project_footpoint uses bottom-center ((x1+x2)/2, y2), NOT bbox center ((x1+x2)/2, (y1+y2)/2)
+        fx, fy = self.homography.project_footpoint((200, 50, 400, 500))
+        exp_x, exp_y = self.homography.project_point(300.0, 500.0)
+        self.assertAlmostEqual(fx, exp_x, places=4)
+        self.assertAlmostEqual(fy, exp_y, places=4)
+
+    def test_is_valid_ground_pixel_with_horizon_inside_image(self) -> None:
+        # Oblique FTC camera view (1992x1100): vanishing horizon lies at y ~= 210px (inside image),
+        # so cv2.getPerspectiveTransform (which fixes H[2,2]=+1 at (0,0)) gives NEGATIVE denom on the field!
+        oblique_corners = [
+            (565.0, 460.0),
+            (1430.0, 455.0),
+            (1940.0, 775.0),
+            (65.0, 760.0),
+        ]
+        h = FieldHomography(oblique_corners, field_size_m=FIELD_SIZE_METERS)
+        # All 4 field corners and interior robot footpoints MUST be valid ground pixels
+        for px, py in oblique_corners + [(561.2, 530.3), (1674.3, 719.8), (1000.0, 620.0)]:
+            self.assertTrue(h.is_valid_ground_pixel(px, py), f"Expected valid ground pixel at ({px}, {py})")
+        # Spectators/banners above the vanishing horizon (y < 180px) MUST be rejected
+        self.assertFalse(h.is_valid_ground_pixel(1000.0, 50.0))
+        self.assertFalse(h.is_valid_ground_pixel(500.0, 100.0))
 
 
 if __name__ == "__main__":

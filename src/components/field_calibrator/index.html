@@ -48,7 +48,7 @@
   <div class="wrapper" id="wrapper">
     <canvas id="calibrator"></canvas>
     <div class="bar">
-      <span>Trage colțurile verzi (1: TL – 4: BL) direct pe imagine.</span>
+      <span id="hint">Trage colțurile verzi (1: TL – 4: BL) direct pe imagine.</span>
       <span class="coords" id="coords"></span>
     </div>
   </div>
@@ -56,11 +56,19 @@
   <script>
     (function () {
       const CORNER_LABELS = ["1: TL", "2: TR", "3: BR", "4: BL"];
-      const HIT_RADIUS_CSS = 22;
-      const HANDLE_RADIUS_CSS = 10;
+      const SLOT_COLORS = {
+        R1: { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.16)", badge: "rgba(220, 38, 38, 0.92)" },
+        R2: { stroke: "#f97316", fill: "rgba(249, 115, 22, 0.16)", badge: "rgba(234, 88, 12, 0.92)" },
+        B1: { stroke: "#3b82f6", fill: "rgba(59, 130, 246, 0.16)", badge: "rgba(37, 99, 235, 0.92)" },
+        B2: { stroke: "#06b6d4", fill: "rgba(6, 182, 212, 0.16)", badge: "rgba(8, 145, 178, 0.92)" },
+      };
+      const HIT_RADIUS_CSS = 20;
+      const HANDLE_RADIUS_CSS = 9;
+      const MIN_BOX_PX = 12;
 
       const canvas = document.getElementById("calibrator");
       const ctx = canvas.getContext("2d");
+      const hintEl = document.getElementById("hint");
       const coordsEl = document.getElementById("coords");
       const wrapper = document.getElementById("wrapper");
 
@@ -69,6 +77,12 @@
       let currentImageB64 = null;
       let imgWidth = 1280;
       let imgHeight = 720;
+
+      // Mode & seed-guarded state (prevents Streamlit reruns from snapping drags back)
+      let mode = "field"; // "field" | "reid"
+      let lastCornersSeed = null;
+      let lastBoxSeed = null;
+
       let corners = [
         [120, 90],
         [1160, 90],
@@ -76,8 +90,15 @@
         [120, 630],
       ];
       let exclusionsPx = [];
-      let draggingIdx = null;
-      let hoverIdx = null;
+
+      let activeSlot = "R1";
+      let activeBox = null; // [x1, y1, x2, y2] in native image pixels
+      let savedBoxes = {};  // { "R1": [x1, y1, x2, y2], ... }
+
+      // Interaction state (100% client-side while dragging)
+      let dragState = null;
+      let hoverCornerIdx = null;
+      let hoverResizeHandle = null;
       let lastReportedHeight = 0;
 
       function postToStreamlit(type, payload) {
@@ -101,26 +122,38 @@
         return imgWidth / rect.width;
       }
 
+      function clampX(x) {
+        return Math.max(0, Math.min(imgWidth - 1, x));
+      }
+
+      function clampY(y) {
+        return Math.max(0, Math.min(imgHeight - 1, y));
+      }
+
       function clientToImage(clientX, clientY) {
         const rect = canvas.getBoundingClientRect();
         const scaleX = rect.width > 0 ? imgWidth / rect.width : 1;
         const scaleY = rect.height > 0 ? imgHeight / rect.height : 1;
-        const x = (clientX - rect.left) * scaleX;
-        const y = (clientY - rect.top) * scaleY;
         return [
-          Math.max(0, Math.min(imgWidth - 1, x)),
-          Math.max(0, Math.min(imgHeight - 1, y)),
+          clampX((clientX - rect.left) * scaleX),
+          clampY((clientY - rect.top) * scaleY),
         ];
       }
 
-      function findNearestHandle(ix, iy) {
+      function normalizeBox(box) {
+        const x1 = clampX(Math.min(box[0], box[2]));
+        const y1 = clampY(Math.min(box[1], box[3]));
+        const x2 = clampX(Math.max(box[0], box[2]));
+        const y2 = clampY(Math.max(box[1], box[3]));
+        return [x1, y1, x2, y2];
+      }
+
+      function findNearestCorner(ix, iy) {
         const hitRadius = HIT_RADIUS_CSS * getDisplayScale();
         let bestIdx = null;
         let bestDist = hitRadius;
         for (let i = 0; i < corners.length; i++) {
-          const dx = ix - corners[i][0];
-          const dy = iy - corners[i][1];
-          const d = Math.hypot(dx, dy);
+          const d = Math.hypot(ix - corners[i][0], iy - corners[i][1]);
           if (d <= bestDist) {
             bestDist = d;
             bestIdx = i;
@@ -129,68 +162,131 @@
         return bestIdx;
       }
 
-      function updateCoordsBar() {
-        const parts = corners.map((c, i) => `P${i + 1}(${Math.round(c[0])}, ${Math.round(c[1])})`);
-        coordsEl.textContent = parts.join(" · ");
+      function getBoxHandles(box) {
+        const [x1, y1, x2, y2] = box;
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        return [
+          { name: "nw", x: x1, y: y1, cursor: "nwse-resize" },
+          { name: "n",  x: mx, y: y1, cursor: "ns-resize" },
+          { name: "ne", x: x2, y: y1, cursor: "nesw-resize" },
+          { name: "e",  x: x2, y: my, cursor: "ew-resize" },
+          { name: "se", x: x2, y: y2, cursor: "nwse-resize" },
+          { name: "s",  x: mx, y: y2, cursor: "ns-resize" },
+          { name: "sw", x: x1, y: y2, cursor: "nesw-resize" },
+          { name: "w",  x: x1, y: my, cursor: "ew-resize" },
+        ];
       }
 
-      function drawPolygon(pts, fillStyle, strokeStyle, lineWidth) {
+      function findBoxHandle(ix, iy, box) {
+        if (!box) return null;
+        const hitRadius = (HIT_RADIUS_CSS * 0.85) * getDisplayScale();
+        const handles = getBoxHandles(box);
+        let best = null;
+        let bestDist = hitRadius;
+        for (let i = 0; i < handles.length; i++) {
+          const d = Math.hypot(ix - handles[i].x, iy - handles[i].y);
+          if (d <= bestDist) {
+            bestDist = d;
+            best = handles[i];
+          }
+        }
+        return best;
+      }
+
+      function isInsideBox(ix, iy, box) {
+        if (!box) return false;
+        return ix >= box[0] && ix <= box[2] && iy >= box[1] && iy <= box[3];
+      }
+
+      function drawPolygon(pts, fillStyle, strokeStyle, lineWidth, dashed) {
         if (!pts || pts.length < 3) return;
+        ctx.save();
+        if (dashed) ctx.setLineDash([8, 6]);
         ctx.beginPath();
         ctx.moveTo(pts[0][0], pts[0][1]);
         for (let i = 1; i < pts.length; i++) {
           ctx.lineTo(pts[i][0], pts[i][1]);
         }
         ctx.closePath();
-        ctx.fillStyle = fillStyle;
-        ctx.fill();
-        ctx.strokeStyle = strokeStyle;
-        ctx.lineWidth = lineWidth;
-        ctx.stroke();
+        if (fillStyle) {
+          ctx.fillStyle = fillStyle;
+          ctx.fill();
+        }
+        if (strokeStyle) {
+          ctx.strokeStyle = strokeStyle;
+          ctx.lineWidth = lineWidth;
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
-      function draw() {
-        const scale = getDisplayScale();
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      function drawBadge(text, x, y, bgColor, scale) {
+        const fontPx = Math.max(11, Math.round(13 * scale));
+        ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        const textW = ctx.measureText(text).width;
+        const padX = 6 * scale;
+        const padY = 4 * scale;
+        const boxH = fontPx + padY * 2;
+        const boxW = textW + padX * 2;
+        let bx = x;
+        let by = y;
+        if (bx + boxW > imgWidth - 4 * scale) bx = imgWidth - boxW - 4 * scale;
+        if (bx < 4 * scale) bx = 4 * scale;
+        if (by < 4 * scale) by = 4 * scale;
+        if (by + boxH > imgHeight - 4 * scale) by = imgHeight - boxH - 4 * scale;
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(bx, by, boxW, boxH);
+        ctx.fillStyle = "#ffffff";
+        ctx.textBaseline = "top";
+        ctx.fillText(text, bx + padX, by + padY);
+      }
 
-        if (imageLoaded) {
-          ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
+      function updateStatusBar() {
+        if (mode === "field") {
+          hintEl.textContent = "Mod 1: Trage cele 4 colțuri verzi (1: TL – 4: BL), apoi apasă „Salvează delimitarea terenului”.";
+          coordsEl.textContent = corners
+            .map((c, i) => `P${i + 1}(${Math.round(c[0])}, ${Math.round(c[1])})`)
+            .join(" · ");
         } else {
-          ctx.fillStyle = "#111827";
-          ctx.fillRect(0, 0, imgWidth, imgHeight);
+          hintEl.textContent = `Mod 2 (${activeSlot}): Desenează, mută sau redimensionează box-ul peste robot.`;
+          if (activeBox) {
+            const b = activeBox.map((v) => Math.round(v));
+            coordsEl.textContent = `${activeSlot}: (${b[0]}, ${b[1]}) → (${b[2]}, ${b[3]}) [${b[2] - b[0]}×${b[3] - b[1]} px]`;
+          } else {
+            coordsEl.textContent = `${activeSlot}: niciun box desenat încă`;
+          }
         }
+      }
 
-        // Field homography polygon
+      function drawFieldMode(scale) {
         drawPolygon(
           corners,
           "rgba(46, 204, 113, 0.18)",
           "#2ecc71",
-          Math.max(2, 3 * scale)
+          Math.max(2, 3 * scale),
+          false
         );
 
-        // Optional BIOBUZZ exclusion zones
         if (Array.isArray(exclusionsPx)) {
           for (let i = 0; i < exclusionsPx.length; i++) {
             drawPolygon(
               exclusionsPx[i],
               "rgba(239, 68, 68, 0.25)",
               "#ef4444",
-              Math.max(1.5, 2.2 * scale)
+              Math.max(1.5, 2.2 * scale),
+              false
             );
           }
         }
 
-        // Subtle dashed edge diagonals/midlines for visual perspective feedback
-        const fontPx = Math.max(12, Math.round(13 * scale));
         const rBase = HANDLE_RADIUS_CSS * scale;
-
         for (let i = 0; i < corners.length; i++) {
           const [cx, cy] = corners[i];
-          const isActive = i === draggingIdx;
-          const isHover = i === hoverIdx;
+          const isActive = dragState && dragState.kind === "corner" && dragState.idx === i;
+          const isHover = !dragState && hoverCornerIdx === i;
           const r = isActive ? rBase * 1.25 : isHover ? rBase * 1.12 : rBase;
 
-          // Outer glow on hover/drag
           if (isActive || isHover) {
             ctx.beginPath();
             ctx.arc(cx, cy, r + 5 * scale, 0, Math.PI * 2);
@@ -206,75 +302,262 @@
           ctx.lineWidth = Math.max(1.5, 2.2 * scale);
           ctx.stroke();
 
-          // Label badge
           const label = isActive
             ? `${CORNER_LABELS[i]} (${Math.round(cx)}, ${Math.round(cy)})`
             : CORNER_LABELS[i];
-          ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, sans-serif`;
-          const textW = ctx.measureText(label).width;
-          const padX = 6 * scale;
-          const padY = 4 * scale;
-          const boxH = fontPx + padY * 2;
-          const boxW = textW + padX * 2;
-          let bx = cx + r + 6 * scale;
-          let by = cy - boxH - 4 * scale;
-          if (bx + boxW > imgWidth - 4 * scale) bx = cx - r - 6 * scale - boxW;
-          if (bx < 4 * scale) bx = 4 * scale;
-          if (by < 4 * scale) by = cy + r + 6 * scale;
-          if (by + boxH > imgHeight - 4 * scale) by = imgHeight - boxH - 4 * scale;
-
-          ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
-          ctx.fillRect(bx, by, boxW, boxH);
-          ctx.fillStyle = "#ffffff";
-          ctx.textBaseline = "top";
-          ctx.fillText(label, bx + padX, by + padY);
+          const fontPx = Math.max(11, Math.round(13 * scale));
+          drawBadge(label, cx + r + 6 * scale, cy - fontPx - 12 * scale, "rgba(15, 23, 42, 0.86)", scale);
         }
-
-        updateCoordsBar();
       }
 
-      function emitCorners() {
-        const value = corners.map((c) => [Math.round(c[0]), Math.round(c[1])]);
-        postToStreamlit("streamlit:setComponentValue", { value: value });
+      function drawReidMode(scale) {
+        // Subtle field boundary context
+        drawPolygon(corners, null, "rgba(46, 204, 113, 0.55)", Math.max(1.5, 2 * scale), true);
+
+        // Other saved slot boxes as dashed reference previews
+        const keys = Object.keys(savedBoxes || {});
+        for (let i = 0; i < keys.length; i++) {
+          const sid = keys[i];
+          if (sid === activeSlot) continue;
+          const b = savedBoxes[sid];
+          if (!Array.isArray(b) || b.length !== 4) continue;
+          const col = SLOT_COLORS[sid] || { stroke: "#cbd5e1", fill: "rgba(203,213,225,0.12)", badge: "rgba(51,65,85,0.85)" };
+          ctx.save();
+          ctx.setLineDash([7 * scale, 5 * scale]);
+          ctx.strokeStyle = col.stroke;
+          ctx.lineWidth = Math.max(1.5, 2 * scale);
+          ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+          ctx.restore();
+          drawBadge(`${sid} ✓`, b[0], b[1] - Math.max(18, 22 * scale), col.badge, scale * 0.9);
+        }
+
+        // Active editable bounding box
+        if (activeBox) {
+          const col = SLOT_COLORS[activeSlot] || SLOT_COLORS.R1;
+          const [x1, y1, x2, y2] = activeBox;
+          ctx.fillStyle = col.fill;
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.strokeStyle = col.stroke;
+          ctx.lineWidth = Math.max(2, 3 * scale);
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+          // 8 resize handles
+          const handles = getBoxHandles(activeBox);
+          const hs = Math.max(6, 7.5 * scale);
+          for (let i = 0; i < handles.length; i++) {
+            const h = handles[i];
+            const isHover = hoverResizeHandle && hoverResizeHandle.name === h.name;
+            const s = isHover ? hs * 1.25 : hs;
+            ctx.fillStyle = isHover ? "#ffffff" : col.stroke;
+            ctx.strokeStyle = "#0f172a";
+            ctx.lineWidth = Math.max(1.2, 1.8 * scale);
+            ctx.fillRect(h.x - s / 2, h.y - s / 2, s, s);
+            ctx.strokeRect(h.x - s / 2, h.y - s / 2, s, s);
+          }
+
+          drawBadge(
+            `${activeSlot} (${Math.round(x2 - x1)}×${Math.round(y2 - y1)})`,
+            x1,
+            y1 - Math.max(20, 24 * scale),
+            col.badge,
+            scale
+          );
+        }
+      }
+
+      function draw() {
+        const scale = getDisplayScale();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        if (imageLoaded) {
+          ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
+        } else {
+          ctx.fillStyle = "#111827";
+          ctx.fillRect(0, 0, imgWidth, imgHeight);
+        }
+
+        if (mode === "field") {
+          drawFieldMode(scale);
+        } else {
+          drawReidMode(scale);
+        }
+        updateStatusBar();
+      }
+
+      function emitFieldValue() {
+        postToStreamlit("streamlit:setComponentValue", {
+          dataType: "json",
+          value: {
+            type: "field",
+            corners: corners.map((c) => [Math.round(c[0]), Math.round(c[1])]),
+            corners_seed: lastCornersSeed,
+            ts: Date.now(),
+          },
+        });
+      }
+
+      function emitReidValue() {
+        if (!activeBox) return;
+        const b = normalizeBox(activeBox).map((v) => Math.round(v));
+        if (b[2] - b[0] < MIN_BOX_PX || b[3] - b[1] < MIN_BOX_PX) return;
+        postToStreamlit("streamlit:setComponentValue", {
+          dataType: "json",
+          value: {
+            type: "reid",
+            slot: activeSlot,
+            bbox: b,
+            box_seed: lastBoxSeed,
+            ts: Date.now(),
+          },
+        });
       }
 
       canvas.addEventListener("pointerdown", function (e) {
         const [ix, iy] = clientToImage(e.clientX, e.clientY);
-        const idx = findNearestHandle(ix, iy);
-        if (idx !== null) {
-          draggingIdx = idx;
+
+        if (mode === "field") {
+          const idx = findNearestCorner(ix, iy);
+          if (idx !== null) {
+            dragState = { kind: "corner", idx: idx };
+            corners[idx] = [ix, iy];
+            canvas.setPointerCapture(e.pointerId);
+            canvas.style.cursor = "grabbing";
+            draw();
+            e.preventDefault();
+          }
+          return;
+        }
+
+        // Re-ID bounding box mode: resize -> move -> draw new
+        const handle = findBoxHandle(ix, iy, activeBox);
+        if (handle) {
+          dragState = {
+            kind: "resize",
+            handle: handle.name,
+            origBox: activeBox.slice(),
+          };
+          canvas.setPointerCapture(e.pointerId);
+          canvas.style.cursor = handle.cursor;
+          e.preventDefault();
+          return;
+        }
+
+        if (isInsideBox(ix, iy, activeBox)) {
+          dragState = {
+            kind: "move",
+            startX: ix,
+            startY: iy,
+            origBox: activeBox.slice(),
+          };
           canvas.setPointerCapture(e.pointerId);
           canvas.style.cursor = "grabbing";
-          corners[idx] = [ix, iy];
-          draw();
           e.preventDefault();
+          return;
         }
+
+        // Start drawing a brand-new bounding box
+        dragState = {
+          kind: "draw",
+          startX: ix,
+          startY: iy,
+        };
+        activeBox = [ix, iy, ix, iy];
+        canvas.setPointerCapture(e.pointerId);
+        canvas.style.cursor = "crosshair";
+        draw();
+        e.preventDefault();
       });
 
       canvas.addEventListener("pointermove", function (e) {
         const [ix, iy] = clientToImage(e.clientX, e.clientY);
-        if (draggingIdx !== null) {
-          corners[draggingIdx] = [ix, iy];
+
+        if (!dragState) {
+          if (mode === "field") {
+            const prev = hoverCornerIdx;
+            hoverCornerIdx = findNearestCorner(ix, iy);
+            canvas.style.cursor = hoverCornerIdx !== null ? "grab" : "crosshair";
+            if (prev !== hoverCornerIdx) draw();
+          } else {
+            const prevName = hoverResizeHandle ? hoverResizeHandle.name : null;
+            hoverResizeHandle = findBoxHandle(ix, iy, activeBox);
+            const nextName = hoverResizeHandle ? hoverResizeHandle.name : null;
+            if (hoverResizeHandle) {
+              canvas.style.cursor = hoverResizeHandle.cursor;
+            } else if (isInsideBox(ix, iy, activeBox)) {
+              canvas.style.cursor = "move";
+            } else {
+              canvas.style.cursor = "crosshair";
+            }
+            if (prevName !== nextName) draw();
+          }
+          return;
+        }
+
+        if (dragState.kind === "corner") {
+          corners[dragState.idx] = [ix, iy];
           draw();
           e.preventDefault();
-        } else {
-          const prevHover = hoverIdx;
-          hoverIdx = findNearestHandle(ix, iy);
-          canvas.style.cursor = hoverIdx !== null ? "grab" : "crosshair";
-          if (prevHover !== hoverIdx) {
-            draw();
-          }
+          return;
+        }
+
+        if (dragState.kind === "draw") {
+          activeBox = normalizeBox([dragState.startX, dragState.startY, ix, iy]);
+          draw();
+          e.preventDefault();
+          return;
+        }
+
+        if (dragState.kind === "move") {
+          const orig = dragState.origBox;
+          const bw = orig[2] - orig[0];
+          const bh = orig[3] - orig[1];
+          const dx = ix - dragState.startX;
+          const dy = iy - dragState.startY;
+          const nx1 = Math.max(0, Math.min(imgWidth - 1 - bw, orig[0] + dx));
+          const ny1 = Math.max(0, Math.min(imgHeight - 1 - bh, orig[1] + dy));
+          activeBox = [nx1, ny1, nx1 + bw, ny1 + bh];
+          draw();
+          e.preventDefault();
+          return;
+        }
+
+        if (dragState.kind === "resize") {
+          let [x1, y1, x2, y2] = dragState.origBox;
+          const name = dragState.handle;
+          if (name.indexOf("w") !== -1) x1 = ix;
+          if (name.indexOf("e") !== -1) x2 = ix;
+          if (name.indexOf("n") !== -1) y1 = iy;
+          if (name.indexOf("s") !== -1) y2 = iy;
+          activeBox = normalizeBox([x1, y1, x2, y2]);
+          draw();
+          e.preventDefault();
         }
       });
 
       function endDrag(e) {
-        if (draggingIdx === null) return;
-        const [ix, iy] = clientToImage(e.clientX, e.clientY);
-        corners[draggingIdx] = [Math.round(ix), Math.round(iy)];
-        draggingIdx = null;
-        canvas.style.cursor = hoverIdx !== null ? "grab" : "crosshair";
-        draw();
-        emitCorners();
+        if (!dragState) return;
+        const kind = dragState.kind;
+        dragState = null;
+
+        if (kind === "corner") {
+          corners = corners.map((c) => [Math.round(c[0]), Math.round(c[1])]);
+          canvas.style.cursor = hoverCornerIdx !== null ? "grab" : "crosshair";
+          draw();
+          emitFieldValue();
+        } else {
+          if (activeBox) {
+            const b = normalizeBox(activeBox).map((v) => Math.round(v));
+            if (b[2] - b[0] >= MIN_BOX_PX && b[3] - b[1] >= MIN_BOX_PX) {
+              activeBox = b;
+              emitReidValue();
+            } else {
+              activeBox = null;
+            }
+          }
+          canvas.style.cursor = "crosshair";
+          draw();
+        }
+
         if (e.pointerId !== undefined && canvas.hasPointerCapture(e.pointerId)) {
           canvas.releasePointerCapture(e.pointerId);
         }
@@ -293,23 +576,53 @@
         if (!event.data || event.data.type !== "streamlit:render") return;
         const args = event.data.args || {};
 
+        if (args.mode === "field" || args.mode === "reid") {
+          mode = args.mode;
+        }
+
         if (args.img_width && args.img_height) {
-          const sizeChanged =
-            args.img_width !== imgWidth || args.img_height !== imgHeight;
-          imgWidth = Number(args.img_width);
-          imgHeight = Number(args.img_height);
-          if (sizeChanged || canvas.width !== imgWidth || canvas.height !== imgHeight) {
+          const nw = Number(args.img_width);
+          const nh = Number(args.img_height);
+          if (canvas.width !== nw || canvas.height !== nh) {
+            imgWidth = nw;
+            imgHeight = nh;
             canvas.width = imgWidth;
             canvas.height = imgHeight;
+          } else {
+            imgWidth = nw;
+            imgHeight = nh;
           }
         }
 
         if (Array.isArray(args.exclusions_px)) {
           exclusionsPx = args.exclusions_px;
         }
+        if (args.active_slot) {
+          activeSlot = String(args.active_slot);
+        }
+        if (args.saved_boxes && typeof args.saved_boxes === "object") {
+          savedBoxes = args.saved_boxes;
+        }
 
-        if (draggingIdx === null && Array.isArray(args.corners) && args.corners.length === 4) {
+        // Seed-guarded corner update: NEVER overwrite client drag on rerun echoes
+        if (
+          args.corners_seed !== undefined &&
+          args.corners_seed !== lastCornersSeed &&
+          Array.isArray(args.corners) &&
+          args.corners.length === 4
+        ) {
+          lastCornersSeed = args.corners_seed;
           corners = args.corners.map((c) => [Number(c[0]), Number(c[1])]);
+        }
+
+        // Seed-guarded bounding box update: ONLY reset when switching slot or explicit reset
+        if (args.box_seed !== undefined && args.box_seed !== lastBoxSeed) {
+          lastBoxSeed = args.box_seed;
+          if (Array.isArray(args.initial_box) && args.initial_box.length === 4) {
+            activeBox = normalizeBox(args.initial_box.map(Number));
+          } else {
+            activeBox = null;
+          }
         }
 
         if (args.image_b64 && args.image_b64 !== currentImageB64) {

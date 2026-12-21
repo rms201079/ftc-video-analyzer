@@ -16,8 +16,10 @@ from src.analytics import analyze_match, export_json, render_field_figure
 from src.components.field_calibrator import field_calibrator
 from src.detector import RobotDetector, load_model_card, resolve_model_path
 from src.homography import FIELD_SIZE_METERS, FieldHomography
-from src.relabel import AllianceRelabeler
-from src.tracker import RobotTracker
+from src.ocr import is_easyocr_available
+from src.reid import extract_robot_signature, get_reid_device
+from src.tracker import SLOT_IDS, RobotTracker, smooth_and_repair_tracks
+from src.visualizer import render_annotated_video
 
 ARTIFACTS_DIR = Path("artifacts")
 DEFAULT_LOCAL_VIDEO = Path("data/match.mp4")
@@ -32,6 +34,30 @@ def _default_corners(width: int, height: int) -> list[tuple[int, int]]:
         (width - mx, height - my),
         (mx, height - my),
     ]
+
+
+def _crop_rgb_preview(
+    frame_bgr: np.ndarray,
+    bbox: tuple[int, int, int, int],
+) -> np.ndarray | None:
+    """Return an RGB crop preview for a bounding box."""
+    fh, fw = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    cx1 = max(0, min(fw, int(x1)))
+    cy1 = max(0, min(fh, int(y1)))
+    cx2 = max(0, min(fw, int(x2)))
+    cy2 = max(0, min(fh, int(y2)))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None
+    crop_bgr = frame_bgr[cy1:cy2, cx1:cx2]
+    return cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+
+
+def _set_field_corners(corners: list[tuple[int, int]]) -> None:
+    """Persist saved and draft field corners cleanly in st.session_state."""
+    normalized = [(int(x), int(y)) for x, y in corners]
+    st.session_state["field_corners"] = list(normalized)
+    st.session_state["draft_field_corners"] = list(normalized)
 
 
 def _get_video_info(video_path: Path) -> dict[str, Any]:
@@ -161,6 +187,12 @@ def _render_sidebar_model_status() -> bool:
     else:
         st.sidebar.caption("`artifacts/model_card.json` nu a fost găsit (opțional).")
 
+    reid_dev = get_reid_device()
+    if reid_dev in ("mps", "cpu"):
+        st.sidebar.caption(f"Re-ID vizual: `MobileNetV3-Small ({reid_dev.upper()}) + HSV`")
+    else:
+        st.sidebar.caption("Re-ID vizual: `HSV + Spatial (fallback)`")
+
     return model_path is not None
 
 
@@ -169,11 +201,16 @@ def _run_pipeline(
     video_filename: str,
     corners_px: list[tuple[float, float]],
     exclusions_m: list[tuple[float, float, float, float]],
+    red_side: str,
     conf_thresh: float,
     iou_thresh: float,
     filter_persons: bool,
     ignore_outside_field: bool,
     frame_stride: int,
+    generate_replay: bool,
+    robot_refs: dict[str, dict[str, Any]] | None,
+    enable_ocr: bool,
+    allowed_teams: dict[str, list[str]] | None,
     progress_bar: Any,
     status_box: Any,
 ) -> dict[str, Any]:
@@ -196,18 +233,19 @@ def _run_pipeline(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    # Map UI confidence slider to ByteTrack high/new thresholds while preserving low-conf recovery.
-    track_low_thresh = min(0.10, conf_thresh * 0.5)
+    low_conf_floor = min(0.20, conf_thresh)
     tracker = RobotTracker(
         homography=homography,
         fps=fps,
+        red_side=red_side,
+        conf_thresh=conf_thresh,
+        low_conf_thresh=low_conf_floor,
         ignore_outside_field=ignore_outside_field,
         exclusions=exclusions_m,
-        track_high_thresh=conf_thresh,
-        track_low_thresh=track_low_thresh,
-        new_track_thresh=conf_thresh,
+        robot_refs=robot_refs,
+        enable_ocr=enable_ocr,
+        allowed_teams=allowed_teams,
     )
-    relabeler = AllianceRelabeler(sample_stride=3, min_votes=2)
 
     frame_idx = 0
     analyzed_frames = 0
@@ -222,21 +260,15 @@ def _run_pipeline(
             if frame_idx % frame_stride == 0:
                 detections = detector.detect(
                     frame,
-                    conf=track_low_thresh,
+                    conf=low_conf_floor,
                     filter_persons=filter_persons,
                 )
-                active_tracks = tracker.update(
+                tracker.update(
                     detections,
                     frame_idx=frame_idx,
                     time_s=frame_idx / fps,
+                    frame_bgr=frame,
                 )
-                for tid, pt in active_tracks:
-                    relabeler.observe(
-                        tid,
-                        frame,
-                        (pt.x1, pt.y1, pt.x2, pt.y2),
-                        frame_idx=frame_idx,
-                    )
                 analyzed_frames += 1
 
                 if total_frames > 0 and (analyzed_frames % 5 == 0 or frame_idx == total_frames - 1):
@@ -248,7 +280,7 @@ def _run_pipeline(
                         f"Cadru {frame_idx + 1}/{total_frames} · "
                         f"Analizate: {analyzed_frames} · "
                         f"Viteză procesare: {proc_fps:.1f} fps · "
-                        f"Track-uri active: {len(tracker.tracks)}"
+                        f"Sloturi inițializate: {tracker.initialized_count}/4"
                     )
             frame_idx += 1
     finally:
@@ -262,8 +294,46 @@ def _run_pipeline(
         f"({analyzed_frames / elapsed_total:.1f} fps) · Backend: {detector.backend.upper()}"
     )
 
-    tracks_history = tracker.get_history()
-    alliances = relabeler.finalize(track_ids=list(tracks_history.keys()))
+    raw_tracks_history = tracker.get_history()
+    tracks_history = smooth_and_repair_tracks(
+        raw_tracks_history,
+        fps=fps,
+        frame_stride=frame_stride,
+    )
+    predicted_history = tracker.get_predicted_history()
+    alliances = tracker.get_alliances()
+    team_numbers = tracker.get_team_numbers()
+
+    annotated_video_path: str | None = None
+    replay_codec: str | None = None
+    replay_warning: str | None = None
+
+    if generate_replay:
+        status_box.text("Se generează videoclipul replay adnotat (bounding boxes + trails)...")
+        progress_bar.progress(0.0)
+        tmp_replay = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+        tmp_replay_path = Path(tmp_replay.name)
+        tmp_replay.close()
+
+        replay_info = render_annotated_video(
+            video_path=video_path,
+            tracker_history=tracks_history,
+            homography=homography,
+            output_path=tmp_replay_path,
+            predicted_history=predicted_history,
+            team_numbers=team_numbers,
+            frame_stride=frame_stride,
+            draw_field_polygon=ignore_outside_field,
+            trail_length=25,
+            progress_callback=lambda frac: progress_bar.progress(min(1.0, float(frac))),
+        )
+        annotated_video_path = replay_info["output_path"]
+        replay_codec = replay_info["codec"]
+        replay_warning = replay_info["warning"]
+        status_box.text(
+            f"Finalizat: {analyzed_frames} cadre analizate ({elapsed_total:.1f}s) · "
+            f"Replay generat ({replay_codec.upper()})"
+        )
 
     video_meta = {
         "filename": video_filename,
@@ -276,9 +346,16 @@ def _run_pipeline(
         "frame_stride": frame_stride,
     }
     config = {
+        "tracker": "fixed_4_slot_reid",
+        "post_processing": "kalman2d_gapfill_savgol",
+        "reid_device": get_reid_device(),
+        "slots": list(SLOT_IDS),
+        "enrolled_slots": sorted(list((robot_refs or {}).keys())),
+        "red_side": red_side,
+        "enable_ocr": enable_ocr,
+        "allowed_teams": allowed_teams,
         "conf": conf_thresh,
         "iou": iou_thresh,
-        "track_low_thresh": round(track_low_thresh, 4),
         "filter_persons": filter_persons,
         "ignore_outside_field": ignore_outside_field,
         "model_path": str(detector.model_path),
@@ -290,7 +367,8 @@ def _run_pipeline(
     payload = analyze_match(
         tracks_history=tracks_history,
         alliances=alliances,
-        total_frames=processed_total,
+        team_numbers=team_numbers,
+        total_frames=max(1, analyzed_frames),
         fps=fps,
         video_meta=video_meta,
         config=config,
@@ -300,9 +378,13 @@ def _run_pipeline(
         "payload": payload,
         "tracks_history": tracks_history,
         "alliances": alliances,
+        "team_numbers": team_numbers,
         "exclusions_m": exclusions_m,
         "backend": detector.backend,
         "fallback_reason": detector.fallback_reason,
+        "annotated_video_path": annotated_video_path,
+        "replay_codec": replay_codec,
+        "replay_warning": replay_warning,
     }
 
 
@@ -311,7 +393,7 @@ def main() -> None:
     st.title("FTC BIOBUZZ Video Analyzer")
     st.caption(
         "Analiză video locală optimizată pentru Apple Silicon — homografie FTC (3.6576 m × 3.6576 m), "
-        "detecție YOLO/ONNX, ByteTrack și hindsight HSV relabeling."
+        "detecție YOLO/ONNX și Fixed-4-Slot Field Tracker (R1, R2, B1, B2) cu Hungarian assignment."
     )
 
     # Sidebar controls
@@ -333,8 +415,15 @@ def main() -> None:
         max_value=0.95,
         value=0.45,
         step=0.05,
-        help="Controlează pragul principal de detecție și inițiere a track-urilor ByteTrack.",
+        help="Pragul minim de încredere pentru detecțiile YOLO trimise către cele 4 sloturi fixe.",
     )
+    alliance_layout = st.sidebar.radio(
+        "Poziție alianțe la start",
+        options=["Red Stânga / Blue Dreapta", "Blue Stânga / Red Dreapta"],
+        index=0,
+        help="Folosit la inițializarea sloturilor R1, R2, B1, B2 în primele cadre ale meciului.",
+    )
+    red_side = "left" if alliance_layout.startswith("Red") else "right"
     frame_stride = st.sidebar.selectbox(
         "Frame stride (viteză pe MacBook Air)",
         options=[1, 2, 3],
@@ -343,6 +432,36 @@ def main() -> None:
     )
     filter_persons = st.sidebar.toggle("Filtru anti-oameni (person)", value=True)
     ignore_outside_field = st.sidebar.toggle("Ignoră exteriorul terenului", value=True)
+    generate_replay = st.sidebar.toggle(
+        "Generează video replay cu bounding boxes",
+        value=True,
+    )
+
+    ocr_installed = is_easyocr_available()
+    enable_ocr = st.sidebar.toggle(
+        "Activează OCR numere echipă",
+        value=False,
+        help="Citește rar (la 15 cadre / după coasting) numărul echipei de pe plăcuța robotului cu EasyOCR.",
+    )
+    allowed_teams: dict[str, list[str]] | None = None
+    if enable_ocr:
+        if not ocr_installed:
+            st.sidebar.warning(
+                "`easyocr` nu este instalat. Rulează `pip install easyocr` pentru OCR."
+            )
+        with st.sidebar.expander("Numere echipe din meci (opțional)", expanded=True):
+            rc1, rc2 = st.columns(2)
+            r_t1 = rc1.text_input("Red Team 1", value="", placeholder="ex. 25631")
+            r_t2 = rc2.text_input("Red Team 2", value="", placeholder="ex. 12345")
+            bc1, bc2 = st.columns(2)
+            b_t1 = bc1.text_input("Blue Team 1", value="", placeholder="ex. 24261")
+            b_t2 = bc2.text_input("Blue Team 2", value="", placeholder="ex. 11556")
+            red_list = ["".join(ch for ch in s if ch.isdigit()) for s in (r_t1, r_t2)]
+            blue_list = ["".join(ch for ch in s if ch.isdigit()) for s in (b_t1, b_t2)]
+            red_list = [t for t in red_list if t]
+            blue_list = [t for t in blue_list if t]
+            if red_list or blue_list:
+                allowed_teams = {"red": red_list, "blue": blue_list}
 
     exclusions_m: list[tuple[float, float, float, float]] = []
     with st.sidebar.expander("Zonă de excludere centrală (BIOBUZZ)"):
@@ -379,20 +498,32 @@ def main() -> None:
     height = video_info["height"]
     total_frames = video_info["total_frames"]
 
-    # Reset calibration defaults when a different video is selected
+    # Reset calibration & enrollment state ONCE when a different video is selected
     video_key = f"{video_filename}:{width}x{height}:{total_frames}"
-    if st.session_state.get("active_video_key") != video_key:
+    if (
+        st.session_state.get("active_video_key") != video_key
+        or "field_corners" not in st.session_state
+    ):
         st.session_state["active_video_key"] = video_key
-        st.session_state["calib_corners"] = _default_corners(width, height)
-        st.session_state["calib_rev"] = 0
+        _set_field_corners(_default_corners(width, height))
+        st.session_state["corners_seed_ver"] = 0
+        st.session_state["robot_refs"] = {}
+        st.session_state["draft_robot_boxes"] = {}
+        st.session_state["box_seed_ver"] = 0
         st.session_state["calib_frame_idx"] = _find_first_good_frame_idx(video_path)
         st.session_state["analysis_result"] = None
+    else:
+        st.session_state.setdefault("draft_field_corners", list(st.session_state["field_corners"]))
+        st.session_state.setdefault("corners_seed_ver", 0)
+        st.session_state.setdefault("robot_refs", {})
+        st.session_state.setdefault("draft_robot_boxes", {})
+        st.session_state.setdefault("box_seed_ver", 0)
 
     tab_calib, tab_analysis = st.tabs(["Calibrare teren", "Analiză & Rezultate"])
 
-    # ---------------- TAB 1: Field Calibration ----------------
+    # ---------------- TAB 1: Field Calibration & One-Shot Re-ID Enrollment ----------------
     with tab_calib:
-        st.subheader("Selectare colțuri teren FTC (TL, TR, BR, BL)")
+        st.subheader("Calibrare teren & Înrolare roboți (One-Shot Re-ID)")
         st.caption(
             f"Rezoluție video: **{width} × {height}** · **{video_info['fps']:.1f} fps** · "
             f"**{total_frames}** cadre ({video_info['duration_s']:.1f}s) · "
@@ -401,7 +532,7 @@ def main() -> None:
 
         max_idx = max(0, total_frames - 1)
         frame_idx = st.slider(
-            "Cadru pentru calibrare",
+            "Cadru pentru calibrare / înrolare roboți",
             min_value=0,
             max_value=max_idx,
             value=min(int(st.session_state.get("calib_frame_idx", 0)), max_idx),
@@ -410,77 +541,189 @@ def main() -> None:
         )
         st.session_state["calib_frame_idx"] = frame_idx
 
-        current_corners = list(
-            st.session_state.get("calib_corners", _default_corners(width, height))
+        calib_mode_label = st.radio(
+            "Mod lucru pe canvas",
+            options=[
+                "Mod 1 · Delimitarea terenului (4 colțuri)",
+                "Mod 2 · Amprentă vizuală roboți (R1, R2, B1, B2)",
+            ],
+            horizontal=True,
+            key="calib_mode_radio",
         )
-        calib_rev = int(st.session_state.get("calib_rev", 0))
+        is_field_mode = calib_mode_label.startswith("Mod 1")
 
         frame_bgr = _read_frame_at(video_path, frame_idx)
         if frame_bgr is None:
             st.error("Nu am putut citi cadrul selectat din videoclip.")
         else:
-            st.caption(
-                "Trage cele 4 colțuri verzi (`1: TL`–`4: BL`) direct pe imagine pentru a calibra terenul."
-            )
-            dragged_corners = field_calibrator(
-                frame_bgr,
-                corners_px=current_corners,
-                exclusions_m=exclusions_m,
-                field_size_m=FIELD_SIZE_METERS,
-                key=f"field_calibrator_{video_key}_{calib_rev}",
-            )
-            if dragged_corners is not None and dragged_corners != current_corners:
-                st.session_state["calib_corners"] = dragged_corners
-                current_corners = dragged_corners
+            saved_corners = list(st.session_state["field_corners"])
+            draft_corners = list(st.session_state["draft_field_corners"])
+            corners_seed = f"{video_key}:c{st.session_state['corners_seed_ver']}"
+            robot_refs: dict[str, dict[str, Any]] = st.session_state["robot_refs"]
+            draft_boxes: dict[str, tuple[int, int, int, int]] = st.session_state["draft_robot_boxes"]
 
-            try:
-                FieldHomography(current_corners, field_size_m=FIELD_SIZE_METERS)
-            except ValueError as exc:
-                st.warning(f"Poligon invalid: {exc}")
+            if is_field_mode:
+                ev = field_calibrator(
+                    frame_bgr,
+                    corners_px=draft_corners,
+                    exclusions_m=exclusions_m,
+                    field_size_m=FIELD_SIZE_METERS,
+                    mode="field",
+                    corners_seed=corners_seed,
+                    key=f"calib_canvas_{video_key}",
+                )
+                if ev is not None and ev.get("type") == "field":
+                    new_c = ev["corners"]
+                    if new_c != draft_corners:
+                        st.session_state["draft_field_corners"] = new_c
+                        draft_corners = new_c
 
-        if st.button("Resetează colțurile implicite"):
-            st.session_state["calib_corners"] = _default_corners(width, height)
-            st.session_state["calib_rev"] = calib_rev + 1
-            st.rerun()
+                b1, b2, b3 = st.columns([1.4, 1.0, 2.2])
+                if b1.button("Salvează delimitarea terenului", type="primary", use_container_width=True):
+                    try:
+                        new_h = FieldHomography(draft_corners, field_size_m=FIELD_SIZE_METERS)
+                        st.session_state["field_corners"] = list(draft_corners)
+                        saved_corners = list(draft_corners)
+                        # Re-project any already-enrolled robot references onto the updated homography
+                        for sid, ref in robot_refs.items():
+                            rx1, _, rx2, ry2 = ref["bbox"]
+                            ref["pos_m"] = new_h.project_point((rx1 + rx2) / 2.0, ry2)
+                        st.success("Delimitarea terenului a fost salvată!")
+                    except ValueError as exc:
+                        st.error(f"Poligon invalid: {exc}")
 
-        with st.expander("Ajustare fină coordonate (px)", expanded=False):
-            labels = (
-                "1 · Stânga-Sus (TL)",
-                "2 · Dreapta-Sus (TR)",
-                "3 · Dreapta-Jos (BR)",
-                "4 · Stânga-Jos (BL)",
-            )
-            edited_corners: list[tuple[int, int]] = []
-            cols = st.columns(4)
-            for i, (col, label) in enumerate(zip(cols, labels)):
-                with col:
-                    st.markdown(f"**{label}**")
-                    cx = st.number_input(
-                        f"X{i + 1} (px)",
-                        min_value=0,
-                        max_value=max(1, width - 1),
-                        value=int(current_corners[i][0]),
-                        step=1,
-                        key=f"corner_x_{i}_{video_key}_{calib_rev}",
+                if b2.button("Resetează colțurile", use_container_width=True):
+                    _set_field_corners(_default_corners(width, height))
+                    st.session_state["corners_seed_ver"] += 1
+                    st.rerun()
+
+                if draft_corners == saved_corners:
+                    b3.success(f"Salvat ✓ — TL{saved_corners[0]} · TR{saved_corners[1]} · BR{saved_corners[2]} · BL{saved_corners[3]}")
+                else:
+                    b3.info("Modificări nesalvate — apasă „Salvează delimitarea terenului”.")
+            else:
+                active_slot = st.radio(
+                    "Selectează robotul pentru înrolare",
+                    options=list(SLOT_IDS),
+                    horizontal=True,
+                    key="reid_active_slot",
+                )
+                saved_boxes_map = {
+                    sid: ref["bbox"] for sid, ref in robot_refs.items() if "bbox" in ref
+                }
+                initial_box = draft_boxes.get(active_slot) or saved_boxes_map.get(active_slot)
+                box_seed = f"{video_key}:{active_slot}:b{st.session_state['box_seed_ver']}"
+
+                col_canvas, col_side = st.columns([2.35, 1.0], gap="medium")
+                with col_canvas:
+                    ev = field_calibrator(
+                        frame_bgr,
+                        corners_px=saved_corners,
+                        exclusions_m=exclusions_m,
+                        field_size_m=FIELD_SIZE_METERS,
+                        mode="reid",
+                        corners_seed=corners_seed,
+                        active_slot=active_slot,
+                        initial_box=initial_box,
+                        saved_boxes=saved_boxes_map,
+                        box_seed=box_seed,
+                        key=f"calib_canvas_{video_key}",
                     )
-                    cy = st.number_input(
-                        f"Y{i + 1} (px)",
-                        min_value=0,
-                        max_value=max(1, height - 1),
-                        value=int(current_corners[i][1]),
-                        step=1,
-                        key=f"corner_y_{i}_{video_key}_{calib_rev}",
-                    )
-                    edited_corners.append((int(cx), int(cy)))
+                    if ev is not None and ev.get("type") == "reid":
+                        ev_slot = str(ev["slot"])
+                        ev_box = ev["bbox"]
+                        if draft_boxes.get(ev_slot) != ev_box:
+                            draft_boxes[ev_slot] = ev_box
+                            st.session_state["draft_robot_boxes"] = draft_boxes
 
-            if st.button("Aplică coordonatele"):
-                st.session_state["calib_corners"] = edited_corners
-                st.session_state["calib_rev"] = calib_rev + 1
-                st.rerun()
+                current_box = draft_boxes.get(active_slot) or saved_boxes_map.get(active_slot)
+
+                with col_side:
+                    st.markdown(f"#### Referință `{active_slot}`")
+                    if current_box is not None:
+                        preview_rgb = _crop_rgb_preview(frame_bgr, current_box)
+                        if preview_rgb is not None:
+                            st.image(
+                                preview_rgb,
+                                caption=f"Crop {active_slot}: {current_box}",
+                                use_container_width=True,
+                            )
+                        try:
+                            h_curr = FieldHomography(saved_corners, field_size_m=FIELD_SIZE_METERS)
+                            bx1, _, bx2, by2 = current_box
+                            px_m, py_m = h_curr.project_point((bx1 + bx2) / 2.0, by2)
+                            st.caption(f"Poziție teren: **({px_m:.2f} m, {py_m:.2f} m)**")
+                        except ValueError:
+                            px_m, py_m = 0.0, 0.0
+                    else:
+                        st.info(
+                            f"Desenează cu mouse-ul un box peste **`{active_slot}`** pe imaginea din stânga."
+                        )
+
+                    if st.button(
+                        "Salvează referința pentru slot",
+                        type="primary",
+                        disabled=current_box is None,
+                        use_container_width=True,
+                    ):
+                        sig = extract_robot_signature(frame_bgr, current_box)
+                        if sig is None:
+                            st.error("Box invalid — nu am putut extrage amprenta vizuală.")
+                        else:
+                            h_curr = FieldHomography(saved_corners, field_size_m=FIELD_SIZE_METERS)
+                            bx1, _, bx2, by2 = current_box
+                            pos_m = h_curr.project_point((bx1 + bx2) / 2.0, by2)
+                            thumb = _crop_rgb_preview(frame_bgr, current_box)
+                            robot_refs[active_slot] = {
+                                "slot_id": active_slot,
+                                "frame_idx": int(frame_idx),
+                                "bbox": tuple(int(v) for v in current_box),
+                                "pos_m": (float(pos_m[0]), float(pos_m[1])),
+                                "signature": sig,
+                                "thumb_rgb": thumb,
+                            }
+                            st.session_state["robot_refs"] = robot_refs
+                            st.success(
+                                f"`{active_slot}` înrolat! (alianță detectată: `{sig.alliance_hint}`)"
+                            )
+                            st.rerun()
+
+                    if st.button(
+                        "Șterge referința slotului",
+                        disabled=(active_slot not in robot_refs and active_slot not in draft_boxes),
+                        use_container_width=True,
+                    ):
+                        robot_refs.pop(active_slot, None)
+                        draft_boxes.pop(active_slot, None)
+                        st.session_state["robot_refs"] = robot_refs
+                        st.session_state["draft_robot_boxes"] = draft_boxes
+                        st.session_state["box_seed_ver"] += 1
+                        st.rerun()
+
+                st.markdown("##### Status înrolare roboți (poze de buletin)")
+                scols = st.columns(4)
+                for col, sid in zip(scols, SLOT_IDS):
+                    with col:
+                        ref = robot_refs.get(sid)
+                        if ref is not None:
+                            st.markdown(f"**`{sid}`** — Înrolat ✓ (cadru {ref['frame_idx']})")
+                            if ref.get("thumb_rgb") is not None:
+                                st.image(ref["thumb_rgb"], width=110)
+                            pm = ref["pos_m"]
+                            st.caption(f"Start: ({pm[0]:.2f}m, {pm[1]:.2f}m)")
+                        else:
+                            st.markdown(f"**`{sid}`** — Neînrolat")
+                            st.caption("Fallback automat")
 
     # ---------------- TAB 2: Analysis & Results ----------------
     with tab_analysis:
         st.subheader("Rulare pipeline & rezultate")
+        enrolled_now = sorted(list(st.session_state.get("robot_refs", {}).keys()))
+        if enrolled_now:
+            st.caption(f"Referințe vizuale active (One-Shot Re-ID): **`{', '.join(enrolled_now)}`**")
+        else:
+            st.caption("Nicio referință vizuală salvată încă — se va folosi inițializarea automată (fallback).")
+
         run_disabled = not model_ready
         if run_disabled:
             st.warning(
@@ -489,7 +732,7 @@ def main() -> None:
             )
 
         if st.button("Rulează analiza", type="primary", disabled=run_disabled):
-            corners_f = [(float(x), float(y)) for x, y in st.session_state["calib_corners"]]
+            corners_f = [(float(x), float(y)) for x, y in st.session_state["field_corners"]]
             try:
                 FieldHomography(corners_f, field_size_m=FIELD_SIZE_METERS)
             except ValueError as exc:
@@ -499,20 +742,29 @@ def main() -> None:
             progress_bar = st.progress(0.0)
             status_box = st.empty()
             try:
+                old_replay = st.session_state.get("annotated_video_path")
                 result = _run_pipeline(
                     video_path=video_path,
                     video_filename=video_filename,
                     corners_px=corners_f,
                     exclusions_m=exclusions_m,
+                    red_side=red_side,
                     conf_thresh=float(conf_thresh),
                     iou_thresh=0.45,
                     filter_persons=bool(filter_persons),
                     ignore_outside_field=bool(ignore_outside_field),
                     frame_stride=int(frame_stride),
+                    generate_replay=bool(generate_replay),
+                    robot_refs=st.session_state.get("robot_refs", {}),
+                    enable_ocr=bool(enable_ocr),
+                    allowed_teams=allowed_teams,
                     progress_bar=progress_bar,
                     status_box=status_box,
                 )
                 st.session_state["analysis_result"] = result
+                st.session_state["annotated_video_path"] = result.get("annotated_video_path")
+                if old_replay and old_replay != result.get("annotated_video_path"):
+                    Path(old_replay).unlink(missing_ok=True)
             except Exception as exc:
                 st.error(f"Eroare în timpul analizei: {exc}")
                 st.stop()
@@ -534,40 +786,46 @@ def main() -> None:
 
         # KPI cards
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Track-uri detectate", summary["total_tracks"])
+        k1.metric("Sloturi fixe", f"{summary['total_tracks']} (R1, R2, B1, B2)")
         k2.metric("Alianța Roșie", summary["red_robots"])
         k3.metric("Alianța Albastră", summary["blue_robots"])
         k4.metric("Durată meci (s)", f"{payload['video'].get('duration_s', 0.0):.1f}")
         k5.metric("Viteză max. globală", f"{summary['global_max_speed_mps']:.2f} m/s")
 
-        # Per-robot stats table
-        st.markdown("### Statistici per robot")
-        if robots:
-            rows = [
+        # Per-robot stats table (always exact 4 rows: R1, R2, B1, B2)
+        st.markdown("### Statistici per robot (R1, R2, B1, B2)")
+        robots_by_id = {str(r["track_id"]): r for r in robots}
+        rows = []
+        for sid in SLOT_IDS:
+            r = robots_by_id.get(sid)
+            if r is None:
+                continue
+            rows.append(
                 {
-                    "Track ID": r["track_id"],
+                    "Slot": sid,
+                    "Echipă": f"#{r['team_number']}" if r.get("team_number") else "—",
                     "Alianță": r["alliance"],
-                    "Conf. alianță": round(r["alliance_confidence"], 2),
-                    "Distanță (m)": r["total_distance_m"],
+                    "Distanță parcursă (m)": r["total_distance_m"],
                     "Viteză medie (m/s)": r["avg_speed_mps"],
                     "Viteză max. (m/s)": r["max_speed_mps"],
-                    "Acoperire (%)": r["match_coverage_pct"],
+                    "Tracking real (%)": r.get("real_tracking_pct", r["match_coverage_pct"]),
+                    "Interpolat (%)": r.get("interpolated_tracking_pct", 0.0),
+                    "Urmărit total (%)": r["match_coverage_pct"],
+                    "Cadre detectate": r["tracked_frames"],
                     "Q1_TL (s)": r["quadrant_time_s"]["Q1_TL"],
                     "Q2_TR (s)": r["quadrant_time_s"]["Q2_TR"],
                     "Q3_BL (s)": r["quadrant_time_s"]["Q3_BL"],
                     "Q4_BR (s)": r["quadrant_time_s"]["Q4_BR"],
                 }
-                for r in robots
-            ]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        else:
-            st.warning("Nu au fost detectați roboți în interiorul terenului calibrat.")
+            )
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
         # Top-down matplotlib figure (trajectories + heatmap)
         st.markdown("### Hartă Top-Down: traiectorii și heatmap")
         fig = render_field_figure(
             tracks_history=result["tracks_history"],
             alliances=result["alliances"],
+            team_numbers=result.get("team_numbers"),
             field_size_m=FIELD_SIZE_METERS,
             exclusions=result["exclusions_m"],
         )
@@ -582,6 +840,24 @@ def main() -> None:
             file_name="ftc_biobuzz_analysis.json",
             mime="application/json",
         )
+
+        # Annotated Replay Video section
+        replay_path_str = st.session_state.get("annotated_video_path") or result.get("annotated_video_path")
+        if replay_path_str:
+            replay_path = Path(replay_path_str)
+            st.markdown("### Replay Video Adnotat")
+            if result.get("replay_warning"):
+                st.warning(result["replay_warning"])
+            if replay_path.is_file():
+                st.video(str(replay_path))
+                st.download_button(
+                    label="Descarcă video replay (.mp4)",
+                    data=replay_path.read_bytes(),
+                    file_name="ftc_biobuzz_replay.mp4",
+                    mime="video/mp4",
+                )
+            else:
+                st.info("Fișierul video adnotat temporar nu mai este disponibil. Rulează din nou analiza.")
 
 
 if __name__ == "__main__":

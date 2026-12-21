@@ -10,6 +10,7 @@ import numpy as np
 from src.components.field_calibrator import (
     compute_exclusion_polygons_px,
     encode_frame_to_jpeg_base64,
+    normalize_bbox,
     normalize_corners,
 )
 from src.homography import FIELD_SIZE_METERS
@@ -43,7 +44,6 @@ class TestCalibratorComponent(unittest.TestCase):
             self.assertGreater(py, 100.0)
             self.assertLess(py, 500.0)
 
-        # Empty exclusions or degenerate corners -> []
         self.assertEqual(compute_exclusion_polygons_px(corners, None), [])
         self.assertEqual(compute_exclusion_polygons_px(corners, []), [])
         degenerate = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0), (300.0, 0.0)]
@@ -70,7 +70,18 @@ class TestCalibratorComponent(unittest.TestCase):
             )
         )
 
-    def test_index_html_implements_streamlit_protocol_and_pointer_drag(self) -> None:
+    def test_normalize_bbox_sorts_clamps_and_rejects_degenerate(self) -> None:
+        # Unsorted drag corners (bottom-right -> top-left) get normalized
+        self.assertEqual(normalize_bbox([200, 300, 50, 80], 640, 480), (50, 80, 200, 300))
+        # Clamps out-of-bounds
+        self.assertEqual(normalize_bbox([-10, -20, 700, 500], 640, 480), (0, 0, 639, 479))
+        # Rejects too-small / degenerate / malformed
+        self.assertIsNone(normalize_bbox([10, 10, 12, 12], 640, 480))
+        self.assertIsNone(normalize_bbox([10, 10, 50], 640, 480))
+        self.assertIsNone(normalize_bbox(None, 640, 480))
+        self.assertIsNone(normalize_bbox([float("nan"), 0, 100, 100], 640, 480))
+
+    def test_index_html_implements_seed_guards_and_dual_mode_drag(self) -> None:
         html_path = (
             Path(__file__).resolve().parent.parent
             / "src"
@@ -85,9 +96,15 @@ class TestCalibratorComponent(unittest.TestCase):
             "streamlit:render",
             "streamlit:setComponentValue",
             "streamlit:setFrameHeight",
+            "corners_seed",
+            "box_seed",
+            "lastCornersSeed",
+            "lastBoxSeed",
             "pointerdown",
             "pointermove",
             "pointerup",
+            "reid",
+            "field",
         ):
             self.assertIn(token, content)
 

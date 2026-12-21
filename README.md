@@ -14,8 +14,9 @@ src/detector.py      YOLO11n robot detector (ONNX Runtime preferred, PyTorch .pt
 src/homography.py    4-corner perspective transform → FTC field plane (3.6576 m × 3.6576 m)
    │                 + field polygon filter & optional BIOBUZZ central exclusion zone
    ▼
-src/tracker.py       Decoupled ByteTrack (runs ONLY on homography-filtered in-field boxes)
-   │                 + ground-plane projection of bbox bottom-center (xc, y2) → (x_m, y_m)
+src/tracker.py       Fixed-4-Slot Field Tracker (R1, R2, B1, B2) in real field meters
+   │                 Start-of-match half-field split, damped velocity coasting,
+   │                 Hungarian assignment (scipy) with HSV penalty & distance gating
    ▼
 src/relabel.py       HSV color sampling + hindsight majority voting → red / blue / unknown
    │
@@ -27,7 +28,7 @@ src/analytics.py     Smoothed distance/speed, match coverage %, quadrant occupan
 ### Key Engineering Decisions
 
 - **Homography-before-tracking:** Spectators, referees, and queued robots are filtered out *before* entering ByteTrack's Kalman filter, preventing wasted track IDs and cross-boundary ID switches.
-- **Two-stage ByteTrack coupling:** The sidebar `conf` slider drives `track_high_thresh` and `new_track_thresh`, while low-confidence detections down to `min(0.10, conf * 0.5)` feed ByteTrack's second-stage occlusion recovery without spawning false new tracks.
+- **Fixed-4-Slot Field Tracker (`R1`, `R2`, `B1`, `B2`):** Replaces dynamic tracker IDs (which fragment into hundreds of tracks behind occlusions) with exactly 4 persistent slots in real field meters, using start-of-match half-field initialization, damped velocity coasting, `scipy.optimize.linear_sum_assignment` (Hungarian algorithm), HSV color mismatch penalties, and distance gating (`1.5 m` recent / `2.5 m` after `> 1 s` missed).
 - **Graceful ONNX → PyTorch fallback:** `src/detector.py` automatically prefers `artifacts/best.onnx` (faster on Mac/CPU via `onnxruntime`) and transparently falls back to `artifacts/best.pt` if `onnxruntime` is not installed.
 - **Hindsight alliance relabeling:** Rather than committing to noisy single-frame colors during partial occlusions, each track accumulates HSV votes across the match and receives its alliance label by majority vote after tracking completes.
 

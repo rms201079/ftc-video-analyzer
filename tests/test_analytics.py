@@ -127,6 +127,80 @@ class TestAnalytics(unittest.TestCase):
         finally:
             plt.close(fig)
 
+    def test_fixed_slot_string_ids_canonical_order_and_default_alliance(self) -> None:
+        tracks = {
+            "B2": [[0, 0.0, 3.0, 3.0, 0, 0, 10, 10, 0.8]],
+            "R2": [[0, 0.0, 0.6, 2.8, 0, 0, 10, 10, 0.8]],
+            "B1": [[0, 0.0, 3.0, 0.6, 0, 0, 10, 10, 0.8]],
+            "R1": [
+                [0, 0.0, 0.5, 0.5, 0, 0, 10, 10, 0.8],
+                [1, 0.1, 0.6, 0.5, 0, 0, 10, 10, 0.85],
+            ],
+        }
+        payload = analyze_match(
+            tracks_history=tracks,
+            alliances={},
+            total_frames=10,
+            fps=10.0,
+        )
+        self.assertEqual(
+            [r["track_id"] for r in payload["robots"]],
+            ["R1", "R2", "B1", "B2"],
+        )
+        self.assertEqual(payload["robots"][0]["alliance"], "red")
+        self.assertEqual(payload["robots"][2]["alliance"], "blue")
+        self.assertEqual(payload["summary"]["red_robots"], 2)
+        self.assertEqual(payload["summary"]["blue_robots"], 2)
+
+        fig = render_field_figure(tracks, alliances={})
+        try:
+            legend_labels = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
+            self.assertEqual(
+                legend_labels,
+                ["R1 (red)", "R2 (red)", "B1 (blue)", "B2 (blue)"],
+            )
+        finally:
+            plt.close(fig)
+
+    def test_real_vs_interpolated_tracking_and_scoring_schema(self) -> None:
+        # 6 real frames + 4 interpolated frames out of 20 total frames -> 30% real, 20% interp, 50% total
+        history = [
+            [0, 0.0, 0.5, 0.5, 0, 0, 10, 10, 0.9, 0],
+            [1, 0.1, 0.6, 0.5, 1, 0, 11, 10, 0.9, 0],
+            [2, 0.2, 0.7, 0.5, 2, 0, 12, 10, 0.9, 1],
+            [3, 0.3, 0.8, 0.5, 3, 0, 13, 10, 0.9, 1],
+            [4, 0.4, 0.9, 0.5, 4, 0, 14, 10, 0.9, 1],
+            [5, 0.5, 1.0, 0.5, 5, 0, 15, 10, 0.9, 1],
+            [6, 0.6, 1.1, 0.5, 6, 0, 16, 10, 0.9, 0],
+            [7, 0.7, 1.2, 0.5, 7, 0, 17, 10, 0.9, 0],
+            [8, 0.8, 1.3, 0.5, 8, 0, 18, 10, 0.9, 0],
+            [9, 0.9, 1.4, 0.5, 9, 0, 19, 10, 0.9, 0],
+        ]
+        payload = analyze_match(
+            tracks_history={"R1": history},
+            alliances={"R1": {"alliance": "red", "confidence": 1.0}},
+            total_frames=20,
+            fps=10.0,
+        )
+        r = payload["robots"][0]
+        self.assertEqual(r["real_tracked_frames"], 6)
+        self.assertEqual(r["interpolated_frames"], 4)
+        self.assertEqual(r["tracked_frames"], 10)
+        self.assertAlmostEqual(r["real_tracking_pct"], 30.0, places=2)
+        self.assertAlmostEqual(r["interpolated_tracking_pct"], 20.0, places=2)
+        self.assertAlmostEqual(r["match_coverage_pct"], 50.0, places=2)
+        self.assertEqual(r["scoring_cycles"], 0)
+        self.assertIsNone(r["avg_cycle_time_sec"])
+        self.assertEqual(r["hive_tips_triggered"], 0)
+        self.assertEqual(r["trajectory"][2]["interpolated"], True)
+        self.assertEqual(r["trajectory"][0]["interpolated"], False)
+
+        # Verify JSON round-trip preserves null avg_cycle_time_sec and counters
+        parsed = json.loads(export_json(payload))
+        self.assertIsNone(parsed["robots"][0]["avg_cycle_time_sec"])
+        self.assertEqual(parsed["robots"][0]["scoring_cycles"], 0)
+        self.assertEqual(parsed["robots"][0]["hive_tips_triggered"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

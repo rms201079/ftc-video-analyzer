@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
@@ -14,6 +14,7 @@ from scipy.signal import savgol_filter
 from src.homography import FIELD_SIZE_METERS, ExclusionZone
 
 QUADRANT_NAMES = ("Q1_TL", "Q2_TR", "Q3_BL", "Q4_BR")
+CANONICAL_SLOTS = ("R1", "R2", "B1", "B2")
 HALF_FIELD_M = FIELD_SIZE_METERS / 2.0
 
 ALLIANCE_COLORS = {
@@ -21,6 +22,31 @@ ALLIANCE_COLORS = {
     "blue": "#2563eb",
     "unknown": "#64748b",
 }
+
+
+def _track_sort_key(tid: int | str) -> tuple[int, int | str]:
+    if isinstance(tid, str) and tid in CANONICAL_SLOTS:
+        return (0, CANONICAL_SLOTS.index(tid))
+    if isinstance(tid, int):
+        return (1, tid)
+    return (2, str(tid))
+
+
+def _default_alliance_for_id(tid: int | str) -> str:
+    if isinstance(tid, str):
+        if tid.startswith("R"):
+            return "red"
+        if tid.startswith("B"):
+            return "blue"
+    return "unknown"
+
+
+def _normalize_track_id(track_id: int | str) -> int | str:
+    return track_id if isinstance(track_id, str) else int(track_id)
+
+
+def _format_track_label(tid: int | str) -> str:
+    return tid if isinstance(tid, str) else f"#{tid}"
 
 
 def get_quadrant(
@@ -48,7 +74,7 @@ def _smooth_series(values: np.ndarray, window: int) -> np.ndarray:
 
 
 def compute_robot_metrics(
-    track_id: int,
+    track_id: int | str,
     history: Sequence[Sequence[float]],
     total_frames: int,
     fps: float,
@@ -59,31 +85,52 @@ def compute_robot_metrics(
     field_size_m: float = FIELD_SIZE_METERS,
 ) -> dict[str, Any]:
     """Compute distance, smoothed speed, coverage, and quadrant occupancy for one track."""
-    alliance = (alliance_info or {}).get("alliance", "unknown")
+    tid = _normalize_track_id(track_id)
+    alliance = (alliance_info or {}).get("alliance") or _default_alliance_for_id(tid)
     alliance_conf = float((alliance_info or {}).get("confidence", 0.0))
     quadrant_time = {q: 0.0 for q in QUADRANT_NAMES}
 
     if not history:
         return {
-            "track_id": int(track_id),
+            "track_id": tid,
             "alliance": alliance,
             "alliance_confidence": round(alliance_conf, 4),
             "total_distance_m": 0.0,
             "avg_speed_mps": 0.0,
             "max_speed_mps": 0.0,
+            "real_tracking_pct": 0.0,
+            "interpolated_tracking_pct": 0.0,
             "match_coverage_pct": 0.0,
+            "real_tracked_frames": 0,
+            "interpolated_frames": 0,
             "tracked_frames": 0,
+            "scoring_cycles": 0,
+            "avg_cycle_time_sec": None,
+            "hive_tips_triggered": 0,
             "quadrant_time_s": quadrant_time,
             "trajectory": [],
         }
 
     ordered = sorted(history, key=lambda row: row[0])
-    arr = np.asarray(ordered, dtype=np.float64)
+    interp_flags = [bool(len(row) >= 10 and row[9]) for row in ordered]
+    arr = np.asarray([row[:9] for row in ordered], dtype=np.float64)
     times = arr[:, 1]
     xs = arr[:, 2]
     ys = arr[:, 3]
 
     tracked_frames = len(ordered)
+    interpolated_frames = sum(1 for flag in interp_flags if flag)
+    real_tracked_frames = tracked_frames - interpolated_frames
+    real_tracking_pct = (
+        min(100.0, (real_tracked_frames / float(total_frames)) * 100.0)
+        if total_frames > 0
+        else 0.0
+    )
+    interpolated_tracking_pct = (
+        min(100.0, (interpolated_frames / float(total_frames)) * 100.0)
+        if total_frames > 0
+        else 0.0
+    )
     coverage_pct = (
         min(100.0, (tracked_frames / float(total_frames)) * 100.0)
         if total_frames > 0
@@ -96,14 +143,21 @@ def compute_robot_metrics(
         q = get_quadrant(float(xs[0]), float(ys[0]), field_size_m=field_size_m)
         quadrant_time[q] = round(default_dt, 3)
         return {
-            "track_id": int(track_id),
+            "track_id": tid,
             "alliance": alliance,
             "alliance_confidence": round(alliance_conf, 4),
             "total_distance_m": 0.0,
             "avg_speed_mps": 0.0,
             "max_speed_mps": 0.0,
+            "real_tracking_pct": round(real_tracking_pct, 2),
+            "interpolated_tracking_pct": round(interpolated_tracking_pct, 2),
             "match_coverage_pct": round(coverage_pct, 2),
+            "real_tracked_frames": real_tracked_frames,
+            "interpolated_frames": interpolated_frames,
             "tracked_frames": tracked_frames,
+            "scoring_cycles": 0,
+            "avg_cycle_time_sec": None,
+            "hive_tips_triggered": 0,
             "quadrant_time_s": quadrant_time,
             "trajectory": [
                 {
@@ -112,8 +166,9 @@ def compute_robot_metrics(
                     "x_m": round(float(row[2]), 4),
                     "y_m": round(float(row[3]), 4),
                     "conf": round(float(row[8]), 4),
+                    "interpolated": is_interp,
                 }
-                for row in ordered
+                for row, is_interp in zip(ordered, interp_flags)
             ],
         }
 
@@ -157,14 +212,21 @@ def compute_robot_metrics(
         max_speed = 0.0
 
     return {
-        "track_id": int(track_id),
+        "track_id": tid,
         "alliance": alliance,
         "alliance_confidence": round(alliance_conf, 4),
         "total_distance_m": round(total_distance, 3),
         "avg_speed_mps": round(avg_speed, 3),
         "max_speed_mps": round(max_speed, 3),
+        "real_tracking_pct": round(real_tracking_pct, 2),
+        "interpolated_tracking_pct": round(interpolated_tracking_pct, 2),
         "match_coverage_pct": round(coverage_pct, 2),
+        "real_tracked_frames": real_tracked_frames,
+        "interpolated_frames": interpolated_frames,
         "tracked_frames": tracked_frames,
+        "scoring_cycles": 0,
+        "avg_cycle_time_sec": None,
+        "hive_tips_triggered": 0,
         "quadrant_time_s": {q: round(v, 3) for q, v in quadrant_time.items()},
         "trajectory": [
             {
@@ -173,19 +235,21 @@ def compute_robot_metrics(
                 "x_m": round(float(row[2]), 4),
                 "y_m": round(float(row[3]), 4),
                 "conf": round(float(row[8]), 4),
+                "interpolated": is_interp,
             }
-            for row in ordered
+            for row, is_interp in zip(ordered, interp_flags)
         ],
     }
 
 
 def analyze_match(
-    tracks_history: dict[int, Sequence[Sequence[float]]],
-    alliances: dict[int, dict[str, Any]],
+    tracks_history: dict[int | str, Sequence[Sequence[float]]],
+    alliances: dict[int | str, dict[str, Any]],
     total_frames: int,
     fps: float,
     video_meta: dict[str, Any] | None = None,
     config: dict[str, Any] | None = None,
+    team_numbers: Mapping[int | str, Any] | None = None,
     field_size_m: float = FIELD_SIZE_METERS,
     smooth_window: int = 5,
 ) -> dict[str, Any]:
@@ -196,7 +260,7 @@ def analyze_match(
     unknown_count = 0
     global_max_speed = 0.0
 
-    for tid in sorted(tracks_history.keys()):
+    for tid in sorted(tracks_history.keys(), key=_track_sort_key):
         metrics = compute_robot_metrics(
             track_id=tid,
             history=tracks_history[tid],
@@ -206,6 +270,17 @@ def analyze_match(
             smooth_window=smooth_window,
             field_size_m=field_size_m,
         )
+        raw_team = (team_numbers or {}).get(tid)
+        if isinstance(raw_team, Mapping):
+            team_num = raw_team.get("team_number")
+            team_conf = float(raw_team.get("confidence", 0.0))
+        else:
+            team_num = raw_team
+            team_conf = 1.0 if team_num else 0.0
+        base_tag = _format_track_label(tid)
+        metrics["team_number"] = team_num
+        metrics["team_confidence"] = round(team_conf, 4)
+        metrics["display_label"] = f"{base_tag} #{team_num}" if team_num else base_tag
         robots.append(metrics)
         if metrics["alliance"] == "red":
             red_count += 1
@@ -274,8 +349,9 @@ def _draw_field_grid(
 
 
 def render_field_figure(
-    tracks_history: dict[int, Sequence[Sequence[float]]],
-    alliances: dict[int, dict[str, Any]] | None = None,
+    tracks_history: dict[int | str, Sequence[Sequence[float]]],
+    alliances: dict[int | str, dict[str, Any]] | None = None,
+    team_numbers: Mapping[int | str, Any] | None = None,
     field_size_m: float = FIELD_SIZE_METERS,
     exclusions: Sequence[ExclusionZone] | None = None,
 ) -> Figure:
@@ -290,11 +366,13 @@ def render_field_figure(
 
     all_x: list[float] = []
     all_y: list[float] = []
+    plotted_any = False
 
-    for tid in sorted(tracks_history.keys()):
+    for tid in sorted(tracks_history.keys(), key=_track_sort_key):
         rows = tracks_history[tid]
         if not rows:
             continue
+        plotted_any = True
         ordered = sorted(rows, key=lambda r: r[0])
         xs = np.array([float(r[2]) for r in ordered], dtype=np.float64)
         ys = np.array([float(r[3]) for r in ordered], dtype=np.float64)
@@ -305,23 +383,27 @@ def render_field_figure(
         all_x.extend(xs[in_bounds].tolist())
         all_y.extend(ys[in_bounds].tolist())
 
-        alliance = alliances.get(tid, {}).get("alliance", "unknown")
+        alliance = alliances.get(tid, {}).get("alliance") or _default_alliance_for_id(tid)
         color = ALLIANCE_COLORS.get(alliance, ALLIANCE_COLORS["unknown"])
-        label = f"#{tid} ({alliance})"
+        raw_team = (team_numbers or {}).get(tid)
+        team_num = raw_team.get("team_number") if isinstance(raw_team, Mapping) else raw_team
+        tag = _format_track_label(tid)
+        display_tag = f"{tag} #{team_num}" if team_num else tag
+        label = f"{display_tag} ({alliance})"
         ax_traj.plot(xs, ys, color=color, linewidth=2.0, alpha=0.85, label=label, zorder=3)
         ax_traj.scatter(xs[0], ys[0], color=color, s=36, marker="o", edgecolor="white", linewidth=0.8, zorder=4)
         ax_traj.scatter(xs[-1], ys[-1], color=color, s=55, marker="s", edgecolor="white", linewidth=0.8, zorder=4)
         ax_traj.text(
             xs[-1] + 0.05,
             ys[-1] - 0.05,
-            f"#{tid}",
+            display_tag,
             fontsize=8,
             fontweight="bold",
             color=color,
             zorder=5,
         )
 
-    if tracks_history:
+    if plotted_any:
         ax_traj.legend(loc="upper right", fontsize=7.5, framealpha=0.85)
 
     # Quadrant corner tags

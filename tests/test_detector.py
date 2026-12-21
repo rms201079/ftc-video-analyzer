@@ -162,6 +162,17 @@ class TestRobotDetector(unittest.TestCase):
             self.assertEqual(load_calls, ["best.pt", "yolo11n.pt"])
             self.assertEqual(person_model.calls[0]["classes"], [0])
 
+    def test_default_detector_conf_is_0_20_and_exposes_footpoint(self) -> None:
+        self.assertEqual(Detection(10, 20, 50, 90, 0.3).footpoint, (30.0, 90.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            art = Path(tmp)
+            (art / "best.pt").write_bytes(b"pt")
+            det = RobotDetector(
+                artifacts_dir=art,
+                _model_loader=lambda path, task=None: _FakeModel([]),
+            )
+            self.assertAlmostEqual(det.conf, 0.20, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

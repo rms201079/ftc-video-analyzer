@@ -7,8 +7,16 @@ import numpy as np
 
 # Standard FTC field dimensions: 12 ft x 12 ft (6 x 6 tiles of 0.6096 m)
 FIELD_SIZE_METERS: float = 3.6576
+# Real-world perimeter tolerance (m) so robots riding right on the wall/edge are kept
+FIELD_MARGIN_M: float = 0.35
 
 ExclusionZone = tuple[float, float, float, float]
+
+
+def bbox_footpoint(bbox: Sequence[float]) -> tuple[float, float]:
+    """Return floor-contact point ((x1 + x2) / 2, y2) for a [x1, y1, x2, y2] box."""
+    x1, _, x2, y2 = (float(v) for v in bbox[:4])
+    return ((x1 + x2) / 2.0, y2)
 
 
 def is_in_exclusion_zone(
@@ -68,17 +76,55 @@ class FieldHomography:
         self.matrix: np.ndarray = cv2.getPerspectiveTransform(src, dst)
         self.inv_matrix: np.ndarray = cv2.getPerspectiveTransform(dst, src)
 
+        # Record the homogeneous denominator sign at the calibrated field centroid.
+        # cv2.getPerspectiveTransform normalizes H[2,2]=+1 at (0,0); when the vanishing
+        # horizon lies inside the image (above the field), ground-plane points have
+        # negative denominators while above-horizon points have positive denominators.
+        center_x = float(np.mean(src[:, 0]))
+        center_y = float(np.mean(src[:, 1]))
+        center_denom = float(
+            self.matrix[2, 0] * center_x
+            + self.matrix[2, 1] * center_y
+            + self.matrix[2, 2]
+        )
+        self._denom_sign: float = -1.0 if center_denom < 0.0 else 1.0
+
+    def is_valid_ground_pixel(self, x_px: float, y_px: float) -> bool:
+        """Guard against homogeneous perspective wrap-around (points above horizon)."""
+        denom = float(
+            self.matrix[2, 0] * float(x_px)
+            + self.matrix[2, 1] * float(y_px)
+            + self.matrix[2, 2]
+        )
+        return (denom * self._denom_sign) > 1e-6
+
     def project_point(self, x_px: float, y_px: float) -> tuple[float, float]:
         """Project a pixel coordinate (x_px, y_px) onto the field plane in meters."""
         pt = np.array([[[float(x_px), float(y_px)]]], dtype=np.float32)
         transformed = cv2.perspectiveTransform(pt, self.matrix)
         return float(transformed[0, 0, 0]), float(transformed[0, 0, 1])
 
+    def project_footpoint(self, bbox: Sequence[float]) -> tuple[float, float]:
+        """Project a bounding box's floor-contact footpoint ((x1 + x2) / 2, y2) into meters."""
+        fx, fy = bbox_footpoint(bbox)
+        return self.project_point(fx, fy)
+
     def unproject_point(self, x_m: float, y_m: float) -> tuple[float, float]:
         """Project a field coordinate (x_m, y_m) in meters back into pixel space."""
         pt = np.array([[[float(x_m), float(y_m)]]], dtype=np.float32)
         transformed = cv2.perspectiveTransform(pt, self.inv_matrix)
         return float(transformed[0, 0, 0]), float(transformed[0, 0, 1])
+
+    def is_within_field_meters(
+        self,
+        x_m: float,
+        y_m: float,
+        margin_m: float = FIELD_MARGIN_M,
+    ) -> bool:
+        """Return True if (x_m, y_m) is inside [-margin_m, field_size_m + margin_m]."""
+        lo = -float(margin_m)
+        hi = self.field_size_m + float(margin_m)
+        return lo <= x_m <= hi and lo <= y_m <= hi
 
     def is_inside_field(
         self,

@@ -62,20 +62,20 @@ class AllianceRelabeler:
         self.min_votes = max(1, int(min_votes))
         self.min_color_ratio = float(min_color_ratio)
         self.dominance_ratio = float(dominance_ratio)
-        self._votes: dict[int, dict[str, int]] = defaultdict(
+        self._votes: dict[int | str, dict[str, int]] = defaultdict(
             lambda: {"red": 0, "blue": 0, "unknown": 0}
         )
-        self._obs_count: dict[int, int] = defaultdict(int)
+        self._obs_count: dict[int | str, int] = defaultdict(int)
 
     def observe(
         self,
-        track_id: int,
+        track_id: int | str,
         frame_bgr: np.ndarray,
         bbox: Sequence[float],
         frame_idx: int | None = None,
     ) -> str:
         """Sample the robot crop for track_id and record a single-frame alliance vote."""
-        tid = int(track_id)
+        tid: int | str = track_id if isinstance(track_id, str) else int(track_id)
         step = self._obs_count[tid] if frame_idx is None else int(frame_idx)
         self._obs_count[tid] += 1
 
@@ -107,15 +107,18 @@ class AllianceRelabeler:
 
     def finalize(
         self,
-        track_ids: Sequence[int] | None = None,
-    ) -> dict[int, dict[str, Any]]:
+        track_ids: Sequence[int | str] | None = None,
+    ) -> dict[int | str, dict[str, Any]]:
         """Assign each track_id a final alliance using majority voting over match history."""
-        all_ids = set(self._votes.keys())
+        all_ids: set[int | str] = set(self._votes.keys())
         if track_ids is not None:
-            all_ids.update(int(tid) for tid in track_ids)
+            all_ids.update(tid if isinstance(tid, str) else int(tid) for tid in track_ids)
 
-        results: dict[int, dict[str, Any]] = {}
-        for tid in sorted(all_ids):
+        def _sort_key(tid: int | str) -> tuple[int, int | str]:
+            return (0, int(tid)) if isinstance(tid, int) else (1, str(tid))
+
+        results: dict[int | str, dict[str, Any]] = {}
+        for tid in sorted(all_ids, key=_sort_key):
             counts = self._votes.get(tid, {"red": 0, "blue": 0, "unknown": 0})
             red_v = int(counts["red"])
             blue_v = int(counts["blue"])
